@@ -527,7 +527,7 @@ export async function downloadVideo(url) {
 
   const args = await buildBypassArgs([
     '-f',
-    'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+    'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[ext=mp4]/best',
     '--merge-output-format',
     'mp4',
     '-o',

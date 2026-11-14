@@ -398,6 +398,7 @@ export async function mangaSearch(query) {
     `?title=${encodeURIComponent(q)}` +
     `&limit=10` +
     `&includes[]=cover_art` +
+    `&includes[]=en` +
     `&hasAvailableChapters=true` +
     `&contentRating[]=safe` +
     `&contentRating[]=suggestive` +

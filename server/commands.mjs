@@ -101,7 +101,7 @@ import {
   buildGifChain
 } from './actions.mjs'
 
-import { playResolve, playConfig, downloadVideo } from './play-service.mjs'
+import { playResolve, playConfig, downloadVideo, playSearch } from './play-service.mjs'
 
 import { downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
 
