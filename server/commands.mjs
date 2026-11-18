@@ -104,6 +104,7 @@ import {
 import { playResolve, playConfig, downloadVideo, playSearch } from './play-service.mjs'
 
 import { downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
+import { toSticker } from './sticker-service.mjs'
 
 import { getDevice } from '@whiskeysockets/baileys'
 
@@ -7697,6 +7698,85 @@ export function getCommand(name) {
 export function commandList() {
   return [...commands.values()].map(({ handler, ...metadata }) => metadata)
 }
+
+/* ───────────────────────
+   STICKER — Convert media to WEBP sticker
+   ─────────────────────── */
+
+const handleSticker = async (ctx, args) => {
+  const { runtime, group, message, sender } = ctx
+
+  // 1. Normalize command content
+  const commandContent = normalizeMessageContent(message?.message) || message?.message || {}
+
+  // 2. Check for attached media
+  const attachedMediaKey = ['imageMessage', 'videoMessage'].find(key => commandContent[key])
+
+  // 3. Check for quoted media
+  const replyContextInfo = message?.message?.extendedTextMessage?.contextInfo || null
+  const quotedId = replyContextInfo?.stanzaId
+  const cachedMsg = quotedId ? runtime.getMessage?.(group?.group_id, quotedId) : null
+  const cachedQuotedMessage = cachedMsg?.message || cachedMsg
+  const cachedQuotedContent = normalizeMessageContent(cachedQuotedMessage) || cachedQuotedMessage || {}
+  const quotedMediaKey = ['imageMessage', 'videoMessage'].find(key => cachedQuotedContent[key])
+
+  // 4. Determine final media source
+  const isQuoted = !!quotedMediaKey
+  const mediaKeyFinal = isQuoted ? quotedMediaKey : attachedMediaKey
+  const mediaContent = isQuoted ? cachedQuotedContent : commandContent
+
+  // 5. Error out if no media is found
+  if (!mediaKeyFinal && !args?.length) {
+    return {
+      text: [
+        '╬───「 🩸 STICKER 」───╬',
+        '│ Converts images, gifs & videos to WhatsApp stickers.',
+        '│ Reply to media or attach it with .sticker',
+        '╬──────────────────────╬'
+      ].join('\n')
+    }
+  }
+
+  // Download media
+  const mediaBuffer = await downloadMediaMessage({ message: mediaContent }, 'buffer', {})
+
+  // Detect animation
+  const isAnimated = Boolean(
+    mediaContent?.videoMessage || mediaContent?.imageMessage?.isAnimated || false
+  )
+
+  // Convert to WEBP
+  const webpBuffer = await toSticker(mediaBuffer, { animated: isAnimated })
+
+  // Send sticker
+  await runtime.sock.sendMessage(
+    group.group_id,
+    { sticker: webpBuffer },
+    { quotedMessageId: message?.key?.id }
+  )
+
+  // Auto-delete command message
+  if (message?.key) {
+    try {
+      await runtime.sock.sendMessage(group.group_id, { delete: message.key })
+    } catch (error) {
+      console.warn('[X STICKER] could not delete command message:', error)
+    }
+  }
+
+  return { text: null, mentions: [] }
+}
+
+register(
+  'sticker',
+  {
+    category: 'media',
+    description: '💬 Turn an image/gif/video into a WhatsApp sticker',
+    usage: '.sticker <@user|url> | .s <@user|url> | .s (reply to media)',
+    aliases: ['s']
+  },
+  handleSticker
+)
 
 export async function executeCommand(ctx, name, args) {
   const command = getCommand(name)

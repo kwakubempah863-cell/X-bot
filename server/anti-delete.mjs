@@ -131,7 +131,7 @@ export class MessageStore {
    * as `text` — that is unavoidable. cacheFromReply() is what
    * upgrades it to `viewonce` later.
    */
-    storeMessage(message) {
+    storeMessage(message, kindOverride) {
     if (!message?.key?.remoteJid || !message?.key?.id) return
 
     /*
@@ -147,7 +147,11 @@ export class MessageStore {
     const id = message.key.id
 
     const inner = message.message || null
-    const kind = inner ? detectKind(inner) : KIND_TEXT
+    const detectedKind = inner ? detectKind(inner) : KIND_TEXT
+    const kind =
+      detectedKind === KIND_VIEWONCE
+        ? detectedKind
+        : kindOverride || detectedKind
     const now = Date.now()
     const envelope = JSON.stringify(message)
 

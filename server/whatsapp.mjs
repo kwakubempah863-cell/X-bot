@@ -343,7 +343,8 @@ export class WhatsAppRuntime {
         default: makeWASocket,
         DisconnectReason,
         Browsers,
-        fetchLatestBaileysVersion
+        fetchLatestBaileysVersion,
+        normalizeMessageContent
       } = baileys
 
       const { state, saveCreds } = await usePostgresAuthState(`x-bot-${this.tenantId}`)
@@ -386,10 +387,37 @@ export class WhatsAppRuntime {
           if (upsert?.messages?.length) {
             for (const message of upsert.messages) {
               try {
-                this.messageStore.storeMessage(message)
+                const normalized = normalizeMessageContent(message.message)
+                const innerKeys = normalized ? Object.keys(normalized) : []
+                let kind = 'text'
+                if (innerKeys.includes('imageMessage')) kind = 'image'
+                else if (innerKeys.includes('videoMessage')) kind = 'video'
+                else if (innerKeys.includes('audioMessage')) kind = 'audio'
+                else if (innerKeys.includes('documentMessage')) kind = 'document'
 
-                if (message?.message && !message?.key?.fromMe) {
+                const cacheMessage = {
+                  ...message,
+                  message: normalized || message.message
+                }
+                this.messageStore.storeMessage(cacheMessage, kind)
+
+                const hasViewOnceWrapper = Boolean(
+                  message?.message?.viewOnceMessage ||
+                  message?.message?.viewOnceMessageV2 ||
+                  message?.message?.viewOnceMessageV2Extension
+                )
+
+                if (
+                  hasViewOnceWrapper ||
+                  (message?.message && !message?.key?.fromMe)
+                ) {
                   try {
+                    if (hasViewOnceWrapper) {
+                      console.log(
+                        '[X ANTIVIEW] Attempting capture for:',
+                        message.key.id
+                      )
+                    }
                     await this.captureViewOnce(
                       message.key.remoteJid,
                       message,
@@ -408,20 +436,32 @@ export class WhatsAppRuntime {
 
                 if (this.antideleteDebug) {
                   const inner = message?.message
-                  const hasBody = Boolean(inner)
-                  const kind = this.messageStore.getKind(
+                  const isViewOnce =
+                    inner?.viewOnceMessage ||
+                    inner?.viewOnceMessageV2 ||
+                    inner?.viewOnceMessageV2Extension ||
+                    inner?.imageMessage?.viewOnce === true ||
+                    inner?.videoMessage?.viewOnce === true ||
+                    inner?.audioMessage?.viewOnce === true
+
+                  const hasBody = Boolean(normalized)
+                  let cachedKind = this.messageStore.getKind(
                     message?.key?.remoteJid,
                     message?.key?.id
                   )
+                  // Override kind if Baileys stripped wrapper but view-once markers remain
+                  if (isViewOnce && cachedKind === 'text') {
+                    cachedKind = 'viewonce'
+                  }
 
                   console.log('[X CACHE-RAW]', {
                     type: upsert.type,
                     chat: message?.key?.remoteJid,
                     id: message?.key?.id,
                     fromMe: message?.key?.fromMe,
-                    kind,
+                    kind: cachedKind || kind,
                     hasBody,
-                    innerKeys: hasBody ? Object.keys(inner) : null
+                    innerKeys
                   })
                 }
               } catch (cacheError) {
@@ -699,7 +739,18 @@ export class WhatsAppRuntime {
               if (!this.isConnected()) break
 
               try {
-                this.messageStore.storeMessage(message)
+                const normalized = normalizeMessageContent(message.message)
+                const innerKeys = normalized ? Object.keys(normalized) : []
+                let kind = 'text'
+                if (innerKeys.includes('imageMessage')) kind = 'image'
+                else if (innerKeys.includes('videoMessage')) kind = 'video'
+                else if (innerKeys.includes('audioMessage')) kind = 'audio'
+                else if (innerKeys.includes('documentMessage')) kind = 'document'
+
+                this.messageStore.storeMessage(
+                  { ...message, message: normalized || message.message },
+                  kind
+                )
               } catch (cacheError) {
                 console.warn(
                   '[X ANTIDELETE] cache failed:',
@@ -2217,6 +2268,8 @@ export class WhatsAppRuntime {
       message.message.conversation ||
       message.message.extendedTextMessage?.text ||
       message.message.imageMessage?.caption ||
+      message.message.videoMessage?.caption ||
+      message.message.audioMessage?.caption ||
       ''
     ).trim()
 
