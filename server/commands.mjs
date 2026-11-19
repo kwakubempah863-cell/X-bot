@@ -8065,6 +8065,144 @@ register(
   handleSticker
 )
 
+/* ───────────────────────
+   STATUS — Post media/text as WhatsApp Status (auto-deletes command)
+   ─────────────────────── */
+
+const handleSetStatus = async (ctx, args) => {
+  const { runtime, group, message, sender } = ctx
+
+  try {
+    // 1. Normalize command content
+    const commandContent =
+      normalizeMessageContent(message?.message) || message?.message || {}
+
+    // 2. Check for attached media (image / video / audio)
+    const attachedMediaKey = [
+      'imageMessage',
+      'videoMessage',
+      'audioMessage'
+    ].find((key) => commandContent[key])
+
+    // 3. Check for quoted media (same pattern as handleSticker)
+    const replyContextInfo =
+      message?.message?.extendedTextMessage?.contextInfo || null
+    const quotedId = replyContextInfo?.stanzaId
+    const cachedMsg = quotedId
+      ? runtime.getMessage?.(group?.group_id, quotedId)
+      : null
+    const cachedQuotedMessage = cachedMsg?.message || cachedMsg
+    const cachedQuotedContent =
+      normalizeMessageContent(cachedQuotedMessage) || cachedQuotedMessage || {}
+    const quotedMediaKey = [
+      'imageMessage',
+      'videoMessage',
+      'audioMessage'
+    ].find((key) => cachedQuotedContent[key])
+
+    // 4. Determine final media source
+    const isQuoted = !!quotedMediaKey
+    const mediaKeyFinal = isQuoted ? quotedMediaKey : attachedMediaKey
+    const mediaContent = isQuoted ? cachedQuotedContent : commandContent
+
+    // 5. Text-only argument
+    const statusText = args.join(' ')
+
+    // 6. Error out if no media and no text
+    if (!mediaKeyFinal && !statusText) {
+      return {
+        text: [
+          '╬───「 🩸 SETSTATUS 」───╬',
+          '│ Post media or text as your WhatsApp Status.',
+          '│ Attach media, reply to media, or use: .setstatus <text>',
+          '╬──────────────────────╬'
+        ].join('\n'),
+        mentions: []
+      }
+    }
+
+    // 7. Download media buffer if media mode (exact handleSticker download call)
+    let mediaBuffer
+    let mimetype
+    if (mediaKeyFinal) {
+      mediaBuffer = await downloadMediaMessage(
+        { message: mediaContent },
+        'buffer',
+        {}
+      )
+      mimetype = mediaContent[mediaKeyFinal]?.mimetype
+    }
+
+    // 8. Build status payload
+    let payload
+    if (mediaKeyFinal === 'imageMessage') {
+      payload = { image: mediaBuffer, caption: statusText || undefined }
+    } else if (mediaKeyFinal === 'videoMessage') {
+      payload = { video: mediaBuffer, caption: statusText || undefined }
+    } else if (mediaKeyFinal === 'audioMessage') {
+      payload = { audio: mediaBuffer, mimetype, ptt: false }
+    } else {
+      payload = { text: statusText }
+    }
+
+    // 9. Build statusJidList from group participants if available
+    const statusJidList = group?.participants
+      ? group.participants.map((p) => p.id).filter(Boolean)
+      : undefined
+
+    // 10. Post to status (raw Baileys API — no existing helper)
+    await runtime.sock.sendMessage('status@broadcast', payload, {
+      statusJidList,
+      backgroundColor: '#000000',
+      font: 2
+    })
+
+    // 11. Auto-delete command message (exact handleSticker snippet)
+    if (message?.key) {
+      try {
+        await runtime.sock.sendMessage(group.group_id, { delete: message.key })
+      } catch (error) {
+        console.warn(
+          '[X SETSTATUS] could not delete command message:',
+          error
+        )
+      }
+    }
+
+    // 12. Themed confirmation (Velvet Devil style)
+    return {
+      text: [
+        '╬───「 🩸 STATUS POSTED 」───╬',
+        '│ Your status has been shared.',
+        '╬──────────────────────╬'
+      ].join('\n'),
+      mentions: []
+    }
+  } catch (error) {
+    console.error(`[X COMMAND] .setstatus failed: ${error?.message || error}`)
+    return {
+      text: [
+        '╬───「 🩸 SETSTATUS 」───╬',
+        '│ Failed to post status.',
+        `│ ${error?.message || 'unknown error'}`,
+        '╬──────────────────────╬'
+      ].join('\n'),
+      mentions: []
+    }
+  }
+}
+
+register(
+  'setstatus',
+  {
+    category: 'media',
+    description: '📲 Post media or text as a WhatsApp Status (auto-deletes command)',
+    usage: '.setstatus <text> | .setstatus (attach media) | .setstatus (reply to media)',
+    aliases: ['ss']
+  },
+  handleSetStatus
+)
+
 export async function executeCommand(ctx, name, args) {
   const command = getCommand(name)
 

@@ -377,11 +377,11 @@ export class WhatsAppRuntime {
         version: version || [4, 23, 9],
         qrTimeout: 120_000,
 
-        syncFullHistory: false,
-        fireInitQueries: false,
-        shouldIgnoreJid: (jid) => jid === 'status@broadcast',
         getMessage: async () => ({ conversation: '' }),
         markOnlineOnConnect: false,
+        syncFullHistory: false,
+        shouldIgnoreJid: (jid) => jid === 'status@broadcast',
+        fireInitQueries: false,
 
         connectTimeoutMs: 120000,
         defaultQueryTimeoutMs: 180000,
@@ -745,9 +745,18 @@ export class WhatsAppRuntime {
         }
       })
 
-      sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      sock.ev.on('messages.upsert', async (m) => {
+          if (!m.messages || !m.messages.length) return;
         try {
-          for (const message of messages || []) {
+          for (const msg of m.messages) {
+    // 1. Skip status broadcasts
+    if (msg.key?.remoteJid === 'status@broadcast') continue;
+
+    // 2. Skip empty stubs (failed decryptions)
+    if (!msg.message || Object.keys(msg.message).length === 0) continue;
+
+    // 3. Use msg.type instead of undefined `type`
+    const messageType = msg.type || msg.message?.type || '';
             try {
               if (!this.isConnected()) break
 
