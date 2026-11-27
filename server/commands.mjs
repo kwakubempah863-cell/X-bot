@@ -5846,9 +5846,20 @@ register(
 
       if (res.ok) {
         const data = await res.json()
-        if (Array.isArray(data) && data.length > 0 && data[0].plainLyrics) {
-          lyrics = data[0].plainLyrics
-          console.log('[X LYRICS] LRCLIB SUCCESS:', data[0].trackName)
+        if (Array.isArray(data) && data.length > 0) {
+          const track = data[0]
+          if (track.syncedLyrics) {
+            lyrics = track.syncedLyrics
+              .split('\n')
+              .map(line => line.replace(/\[\d{2}:\d{2}\.\d{2,3}\]\s*/g, '').trim())
+              .filter(line => line.length > 0)
+              .join('\n')
+          } else if (track.plainLyrics) {
+            lyrics = track.plainLyrics
+          }
+          if (lyrics) {
+            console.log('[X LYRICS] LRCLIB SUCCESS:', track.trackName)
+          }
         }
       }
     } catch (e) {
@@ -5962,62 +5973,56 @@ register(
       return '❌ Could not find lyrics for this track.'
     }
 
-    const rawLyrics = lyrics.replace(/\r\n?/g, '\n')
-    const cleanLyrics = rawLyrics
-      .replace(/^Paroles de la chanson .* par .*\r?\n+/i, '')
-      .replace(/\bhttps?:\/\/\S+|www\.\S+/gi, '')
+    // Clean and professionally format the lyrics
+    let cleanLyrics = lyrics
       .split('\n')
       .map((line) => {
-        const trimmed = line.trim()
-        if (!trimmed) return ''
-        if (trimmed.startsWith('[') || trimmed[0] === trimmed[0].toUpperCase()) {
-          return trimmed
-        }
-        return trimmed.replace(/\b\w/g, (letter) => letter.toUpperCase())
+        // Remove any remaining timestamp brackets just in case
+        const stripped = line.replace(/\[\d{2}:\d{2}\.\d{2,3}\]/g, '').trim();
+        if (!stripped) return '';
+        // Title case the line
+        return stripped.replace(/\b\w/g, (l) => l.toUpperCase());
       })
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
+      .filter((line, index, arr) => {
+        // Remove consecutive blank lines
+        return !(line === '' && arr[index - 1] === '');
+      })
+      .join('\n');
 
-    if (!cleanLyrics) {
-      return '❌ Lyrics were found, but no readable lyrics remained after cleanup.'
+    // Truncation guard (WhatsApp caption limit)
+    if (cleanLyrics.length > 3000) {
+      cleanLyrics = cleanLyrics.slice(0, 3000) + '\n\n... *(truncated)*';
     }
 
-    let displayLyrics = cleanLyrics
-    if (displayLyrics.length > 3500) {
-      const maxLength = 3300
-      const cutPoint = displayLyrics.lastIndexOf('\n', maxLength)
-      const safeCut = cutPoint > maxLength * 0.75 ? cutPoint : maxLength
-      displayLyrics = `${displayLyrics.slice(0, safeCut).trimEnd()}\n\n... *(truncated)*`
-    }
-
-    const finalMessage = [
+    const captionText = [
       '╬════════════════════════════╬',
       '   🥀 V E L V E T   L Y R I C S 🥀',
       '╬════════════════════════════╬',
       '',
       `🎤 *${title.toUpperCase()}*`,
-      `👤 ${artist || 'Unknown artist'}`,
-      '🩸 _Provided by Genius_',
+      `👤 ${artist}`,
+      '🩸 _Provided by LRCLIB_',
       '',
-      displayLyrics,
+      '╬────────────────────────────╬',
+      '',
+      cleanLyrics,
       '',
       '╬────────────────────────────╬',
       '» Powered by Velvet Devil 🍷'
-    ].join('\n')
+    ].join('\n');
 
     const imageUrl = albumArt || video?.thumbnail
 
     if (imageUrl && group?.group_id && runtime?.safeSendMessage) {
       await runtime.safeSendMessage(
         group.group_id,
-        { image: { url: imageUrl }, caption: finalMessage },
+        { image: { url: imageUrl }, caption: captionText },
         { label: 'lyrics card' }
       )
       return null
     }
 
-    return finalMessage
+    return captionText
     } catch (error) {
       console.error('[X LYRICS] CRASH:', error);
       return '❌ Lyrics command crashed.'

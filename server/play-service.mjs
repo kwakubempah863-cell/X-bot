@@ -318,16 +318,13 @@ async function buildBypassArgs(extra = []) {
     '--extractor-retries', '5',
     '--socket-timeout', '30',
     '--force-ipv4',
-    '--downloader', 'aria2c',
-    '--downloader-args', 'aria2c:-x 16 -s 16 -k 1M',
 
     /* Geo bypass */
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
     /* Bypass age gate and consent */
-    '--age-limit', '99',
-    '--extractor-args', 'youtube:player_client=android',
+    '--extractor-args', 'youtube:player_client=ios,android_vr',
   ];
 
   return args.concat(extra);
@@ -575,7 +572,28 @@ export async function playResolve(query) {
     if (!(await ytdlpAvailable())) throw new Error('YTDLP_MISSING');
     if (!(await ffmpegAvailable())) throw new Error('FFMPEG_MISSING');
 
-    const video = await playSearch(query);
+    let video;
+    try {
+      video = await playSearch(query);
+    } catch (error) {
+      if (error?.message === 'NO_RESULTS') {
+        // Fallback: retry without artist name if the query contains " - "
+        const fallbackQuery = query.includes(' - ')
+          ? query.split(' - ')[0].trim()
+          : query;
+        if (fallbackQuery !== query) {
+          try {
+            video = await playSearch(fallbackQuery);
+          } catch {
+            throw new Error('NO_RESULTS');
+          }
+        } else {
+          throw new Error('NO_RESULTS');
+        }
+      } else {
+        throw error;
+      }
+    }
     const duration = Number(video?.seconds || 0);
 
     if (!duration || duration <= 0) throw new Error('AUDIO_UNAVAILABLE');
