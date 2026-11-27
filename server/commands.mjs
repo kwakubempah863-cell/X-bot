@@ -6375,40 +6375,25 @@ register(
         '╬════════════════════════════╬'
       ].join('\n')
 
-      await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message })
-
-      let thumbnailBuffer = null
-      try {
-        if (result.thumbnailBuffer?.length) {
-          thumbnailBuffer = result.thumbnailBuffer
-        }
-        const thumbnailUrl = result.thumbnailUrl || result.thumbnail
-        if (thumbnailUrl) {
-          const thumbRes = await fetch(thumbnailUrl, {
-            signal: AbortSignal.timeout(15000)
-          })
-          if (thumbRes.ok) {
-            thumbnailBuffer = Buffer.from(await thumbRes.arrayBuffer())
-          }
-        }
-      } catch (error) {
-        console.warn('[X PLAY] Failed to download thumbnail:', error?.message || error)
+      // Send the Image with the Caption
+      const thumbUrl = result?.thumbnailUrl || result?.thumbnail
+      if (thumbUrl) {
+        await runtime.sock.sendMessage(jid, {
+          image: { url: thumbUrl },
+          caption: captionText
+        }, { quoted: message })
+      } else {
+        // Fallback if no thumbnail exists
+        await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message })
       }
 
-      const audioPayload = {
+      // Send the Audio
+      await runtime.sock.sendMessage(jid, {
         audio: mp3Buffer,
         mimetype: 'audio/mpeg',
         ptt: false,
         fileName: `${title}.mp3`
-      }
-      if (thumbnailBuffer) {
-        audioPayload.jpegThumbnail = thumbnailBuffer
-      }
-
-      const finalMp3Buffer = await embedMp3Thumbnail(mp3Buffer, thumbnailBuffer)
-      audioPayload.audio = finalMp3Buffer
-
-      await runtime.sock.sendMessage(jid, audioPayload, { quoted: message })
+      }, { quoted: message })
 
       return null
     } catch (error) {
