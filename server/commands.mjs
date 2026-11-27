@@ -5774,6 +5774,8 @@ register(
     usage: '.lyrics <song> [ - artist]'
   },
   async ({ args, runtime, group }) => {
+    console.log('[X LYRICS] Handler triggered! Raw args:', args)
+    try {
     const query = args.join(' ').trim()
 
     if (!query) {
@@ -5826,94 +5828,53 @@ register(
       }
     }
 
-    const geniusToken = process.env.GENIUS_ACCESS_TOKEN
-    if (!geniusToken) {
-      return '❌ Genius lyrics search is unavailable: GENIUS_ACCESS_TOKEN is not configured.'
-    }
-
-    const searchQuery = artist && title
-      ? `${title} ${artist}`
-      : title || query
-    console.log('[X LYRICS] Genius search query:', searchQuery)
-
-    let lyrics = ''
+    let lyrics = null
     let albumArt = video?.thumbnail || ''
     let fallbackArtist = artist
     let fallbackTitle = title
+
+    // 1. Try LRCLIB.net
     try {
-      const searchResponse = await fetch(
-        `https://api.genius.com/search?q=${encodeURIComponent(searchQuery)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${geniusToken}`
-          },
-          signal: AbortSignal.timeout(15000)
-        }
-      )
-      if (!searchResponse.ok) {
-        throw new Error(`Genius search failed with status ${searchResponse.status}`)
-      }
+      const lrclibUrl = `https://lrclib.net/api/search?q=${encodeURIComponent(title + ' ' + artist)}`
+      console.log('[X LYRICS] Trying LRCLIB:', lrclibUrl)
 
-      const searchData = await searchResponse.json()
-      const match = searchData?.response?.hits?.find((hit) =>
-        hit?.type === 'song' && hit?.result?.url
-      )?.result
-
-      if (!match?.url) {
-        console.log('[X LYRICS] Genius URL: not found')
-        console.log('[X LYRICS] Lyrics found: false')
-        return '❌ Could not find lyrics for this track.'
-      }
-
-      const geniusSongUrl = new URL(match.url)
-      if (
-        geniusSongUrl.protocol !== 'https:' ||
-        !/(^|\.)genius\.com$/i.test(geniusSongUrl.hostname)
-      ) {
-        throw new Error('Genius returned an invalid song URL')
-      }
-
-      console.log('[X LYRICS] Genius URL:', geniusSongUrl.toString())
-      fallbackArtist =
-        match.artist_names ||
-        match.primary_artist?.name ||
-        artist ||
-        'Unknown artist'
-      fallbackTitle = match.title || title || query
-      albumArt =
-        match.song_art_image_thumbnail_url ||
-        match.header_image_thumbnail_url ||
-        albumArt
-
-      const pageResponse = await fetch(geniusSongUrl.toString(), {
-        headers: { 'user-agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(15000)
+      const res = await fetch(lrclibUrl, {
+        headers: { 'User-Agent': 'VelvetDevilBot/1.0 (https://github.com/BempsX/X-Bot)' },
+        signal: AbortSignal.timeout(10000)
       })
-      if (!pageResponse.ok) {
-        throw new Error(`Genius page request failed with status ${pageResponse.status}`)
+      console.log('[X LYRICS] LRCLIB status:', res.status)
+
+      if (res.ok) {
+        const data = await res.json()
+        if (Array.isArray(data) && data.length > 0 && data[0].plainLyrics) {
+          lyrics = data[0].plainLyrics
+          console.log('[X LYRICS] LRCLIB SUCCESS:', data[0].trackName)
+        }
       }
-
-      const html = await pageResponse.text()
-      const $ = cheerio.load(html)
-      lyrics = $('div[data-lyrics-container="true"]')
-        .map((_, element) => {
-          const containerHtml = $(element).html() || ''
-          const withLineBreaks = containerHtml
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<\/(?:p|div)>/gi, '\n')
-          return cheerio
-            .load(`<div>${withLineBreaks}</div>`)('div')
-            .first()
-            .text()
-        })
-        .get()
-        .join('\n')
-
-      console.log('[X LYRICS] Lyrics found:', Boolean(lyrics.trim()))
-    } catch (error) {
-      console.warn('[X LYRICS] Genius lookup failed:', error?.message || error)
-      console.log('[X LYRICS] Lyrics found: false')
+    } catch (e) {
+      console.warn('[X LYRICS] LRCLIB threw:', e.message)
     }
+
+    // 2. Fallback to lyrics.ovh
+    if (!lyrics) {
+      try {
+        const ovhUrl = `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`
+        console.log('[X LYRICS] Trying lyrics.ovh:', ovhUrl)
+        const ovhRes = await fetch(ovhUrl, { signal: AbortSignal.timeout(10000) })
+        console.log('[X LYRICS] lyrics.ovh status:', ovhRes.status)
+        if (ovhRes.ok) {
+          const ovhData = await ovhRes.json()
+          if (ovhData.lyrics) {
+            lyrics = ovhData.lyrics
+            console.log('[X LYRICS] lyrics.ovh SUCCESS')
+          }
+        }
+      } catch (e) {
+        console.warn('[X LYRICS] lyrics.ovh threw:', e.message)
+      }
+    }
+
+    console.log('[X LYRICS] Final lyrics status:', lyrics ? 'FOUND' : 'NOT FOUND')
 
     if (!lyrics) {
       const cleanFallbackValue = (value) => String(value || '')
@@ -5973,6 +5934,28 @@ register(
           console.warn('[X LYRICS] Lyrics fallback failed:', error?.message || error)
         }
       }
+
+      // Popcat.xyz lyrics fallback (handles artists lyrics.ovh misses)
+      if (!lyrics && title && artist) {
+        try {
+          const popcatRes = await fetch(
+            'https://api.popcat.xyz/lyrics?song=' +
+              encodeURIComponent(title + ' ' + artist),
+            { signal: AbortSignal.timeout(15000) }
+          )
+          if (popcatRes.ok) {
+            const popcatData = await popcatRes.json()
+            const popcatLyrics = String(popcatData?.lyrics || '').trim()
+            if (popcatLyrics) {
+              lyrics = popcatLyrics
+              console.log('[X LYRICS] Popcat fallback lyrics found:', title, '-', artist)
+            }
+          }
+        } catch (error) {
+          console.warn('[X LYRICS] Popcat fallback failed:', error?.message || error)
+        }
+      }
+
     }
 
     if (!lyrics) {
@@ -6035,6 +6018,10 @@ register(
     }
 
     return finalMessage
+    } catch (error) {
+      console.error('[X LYRICS] CRASH:', error);
+      return '❌ Lyrics command crashed.'
+    }
   }
 )
 
@@ -6375,16 +6362,25 @@ register(
         '╬════════════════════════════╬'
       ].join('\n')
 
-      // Send the Image with the Caption
-      const thumbUrl = result?.thumbnailUrl || result?.thumbnail
+      // Construct the HD thumbnail URL using the video ID
+      const videoId = result?.id || result?.videoId;
+      const thumbUrl = videoId ? `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg` : null;
+
+      console.log('[X PLAY] Constructed Thumbnail URL:', thumbUrl);
+
       if (thumbUrl) {
-        await runtime.sock.sendMessage(jid, {
-          image: { url: thumbUrl },
-          caption: captionText
-        }, { quoted: message })
+        try {
+          await runtime.sock.sendMessage(jid, {
+            image: { url: thumbUrl },
+            caption: captionText
+          }, { quoted: message });
+          console.log('[X PLAY] Image sent successfully');
+        } catch (err) {
+          console.error('[X PLAY] Image send failed:', err.message);
+          await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message });
+        }
       } else {
-        // Fallback if no thumbnail exists
-        await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message })
+        await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message });
       }
 
       // Send the Audio

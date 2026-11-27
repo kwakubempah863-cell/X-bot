@@ -685,8 +685,11 @@ export async function playResolve(query) {
         throw new Error('EMPTY_OUTPUT');
       }
 
+      const videoId = video.videoId || (video.url?.match(/[?&]v=([^&]+)/)?.[1]) || null;
+
       return {
         buffer,
+        id: videoId,
         title: metadata?.title || video.title || 'Unknown',
         artist:
           metadata?.artist ||
