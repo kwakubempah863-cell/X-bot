@@ -77,7 +77,7 @@ const app = Fastify({
 
 const origins = process.env.X_CORS_ORIGIN
   ? process.env.X_CORS_ORIGIN.split(',').map((v) => v.trim()).filter(Boolean)
-  : true
+  : false
 
 await app.register(cors, { origin: origins, credentials: true })
 
@@ -163,13 +163,13 @@ function canAccessTenant(req, tenantId) {
 
 app.get('/health', async () => ({
   ok: true,
-  service: 'x-whatsapp-bot',
+  service: 'velvet-devil-whatsapp-bot',
   timestamp: new Date().toISOString()
 }))
 
 app.get('/api/health', async () => ({
   ok: true,
-  service: 'x-runtime',
+  service: 'velvet-devil-runtime',
   time: new Date().toISOString()
 }))
 
@@ -334,6 +334,10 @@ app.post('/api/runtime/connect', async (_r, reply) => {
 })
 
 app.post('/api/runtime/pairing', async (req, reply) => {
+  if (!runtime) {
+    return reply.code(503).send({ error: 'Default runtime is not running' })
+  }
+
   try {
     return { code: await runtime.pairingCode(req.body?.number) }
   } catch (e) {
@@ -342,6 +346,10 @@ app.post('/api/runtime/pairing', async (req, reply) => {
 })
 
 app.post('/api/runtime/logout', async (_r, reply) => {
+  if (!runtime) {
+    return reply.code(503).send({ error: 'Default runtime is not running' })
+  }
+
   try {
     return await runtime.logout()
   } catch (e) {
@@ -350,6 +358,10 @@ app.post('/api/runtime/logout', async (_r, reply) => {
 })
 
 app.post('/api/runtime/sync', async (_r, reply) => {
+  if (!runtime) {
+    return reply.code(503).send({ error: 'Default runtime is not running' })
+  }
+
   try {
     return {
       ok: true,

@@ -307,9 +307,9 @@ const MANGADEX_UPLOADS = 'https://uploads.mangadex.org'
 const CONTACT = process.env.MANGADEX_CONTACT || 'x-bot@example.com'
 
 const UA_POOL = [
-  `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 X-Bot/1.0 (${CONTACT})`,
-  `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15 X-Bot/1.0 (${CONTACT})`,
-  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 X-Bot/1.0 (${CONTACT})`
+  `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Velvet-Devil/1.0 (${CONTACT})`,
+  `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15 Velvet-Devil/1.0 (${CONTACT})`,
+  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 Velvet-Devil/1.0 (${CONTACT})`
 ]
 
 function headers() {

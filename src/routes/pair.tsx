@@ -16,7 +16,7 @@ import {
 export const Route = createFileRoute('/pair')({
   head: () => ({
     meta: [
-      { title: 'Pair your X bot' },
+      { title: 'Pair Velvet Devil' },
       {
         name: 'description',
         content: 'Pair your WhatsApp number to run your own X bot.'
@@ -177,12 +177,12 @@ function PairPage() {
     <div className="flex min-h-dvh items-center justify-center bg-background px-6 py-12">
       <Card className="w-full max-w-lg border-primary/25">
         <CardHeader>
-          <div className="mb-3 flex size-14 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_22px_rgba(0,212,255,0.22)]">
-            <img src="/x-icon.png" alt="X Bot" className="h-full w-full object-cover" />
+          <div className="mb-3 flex size-14 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_22px_rgba(190,18,60,0.22)]">
+            <img src="/velvet-devil.png" alt="Velvet Devil" className="h-full w-full object-cover" />
           </div>
-          <CardTitle className="font-serif text-3xl">Pair your X bot</CardTitle>
+          <CardTitle className="font-serif text-3xl">Pair Velvet Devil</CardTitle>
           <p className="text-sm text-muted-foreground">
-            Link your WhatsApp number to run your own personal X bot.
+            Link your WhatsApp number to run your own personal Velvet Devil bot.
           </p>
         </CardHeader>
 

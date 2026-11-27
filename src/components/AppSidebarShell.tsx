@@ -104,10 +104,10 @@ export function AppSidebarShell() {
         >
           {!collapsed && (
             <>
-              <div className="flex items-center justify-center h-8 w-8 rounded-lg overflow-hidden border border-primary/40 bg-black shrink-0 shadow-[0_0_16px_rgba(0,212,255,0.25)]">
-                <img src="/x-icon.png" alt="X Bot" className="h-full w-full object-cover" />
+              <div className="flex items-center justify-center h-8 w-8 rounded-lg overflow-hidden border border-primary/40 bg-black shrink-0 shadow-[0_0_16px_rgba(190,18,60,0.25)]">
+                <img src="/velvet-devil.png" alt="Velvet Devil" className="h-full w-full object-cover" />
               </div>
-              <span className="flex-1 font-semibold text-sm truncate">X Bot</span>
+              <span className="flex-1 font-semibold text-sm truncate">Velvet Devil</span>
             </>
           )}
           <Tooltip>

@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="public/x-icon.png" alt="X-Bot icon" width="180" />
+  <img src="public/velvet-devil.png" alt="Velvet Devil Infernal Crest" width="320" />
 </p>
 
-<h1 align="center">X-Bot</h1>
+<h1 align="center">Velvet Devil</h1>
 
 <p align="center"><strong>The multifunctional WhatsApp bot and Control Center.</strong></p>
-<p align="center"><strong>Created by BempsX, the God Creator of X-Bot.</strong></p>
+<p align="center"><strong>Created by BempsX.</strong></p>
 
-X-Bot is a persistent WhatsApp automation runtime with a web Control Center. It combines group administration and moderation with games, social features, AI, media tools, progression, and the VICE role-playing economy. Runtime data is stored in SQLite and scoped by tenant and group.
+Velvet Devil is a persistent WhatsApp automation runtime with a web Control Centre. It combines group administration and moderation with games, social features, AI, media tools, progression, and the VICE role-playing economy. Runtime data is stored in SQLite and scoped by tenant and group.
 
 ## Contents
 
@@ -21,7 +21,7 @@ X-Bot is a persistent WhatsApp automation runtime with a web Control Center. It 
 
 ## Features
 
-| Area | What X-Bot provides |
+| Area | What Velvet Devil provides |
 | --- | --- |
 | WhatsApp runtime | Baileys connection, QR and pairing-code login, persisted multi-file authentication, reconnect handling, group and participant synchronization. |
 | Group tools | Group/member/admin details, rules, statistics, tagging, and per-group welcome and goodbye messages with editable templates. |
@@ -131,7 +131,7 @@ Set configuration in the root `.env` file or the process environment. Keep real 
 | `X_DEFAULT_PREFIX` | WhatsApp command prefix; defaults to `.`. |
 | `X_OWNER_JID`, `X_OWNER_LID`, `X_OWNER_USERNAME`, `X_OWNER_NUMBER` | Trusted owner identity values. Configure at least one before using owner-only commands. Use the account's international number without `+` or spaces when setting `X_OWNER_NUMBER`. |
 | `X_API_KEY` | Optional API key for protected API requests. |
-| `X_CORS_ORIGIN` | Comma-separated allowed origins for a deployed Control Center/API. |
+| `X_CORS_ORIGIN` | Comma-separated allowed origins for a deployed Control Center/API. Cross-origin access is disabled unless this is configured. |
 | `X_AI_PROVIDER` | AI provider: `gemini` (default), `local`, `ollama`, `openai`, `groq` (or `grok`), or `openrouter`. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_BASE_URL` | Gemini provider credentials and endpoint/model settings. |
 | `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Local Ollama endpoint and model. |
@@ -195,7 +195,7 @@ Templates and their enabled/disabled states are stored per group. When available
 
 | Asset | Use |
 | --- | --- |
-| `public/x-icon.png` | X-Bot README and application icon. |
-| `public/x-menu.png` | Default cyber-style menu artwork and Control Center preview. |
+| `public/velvet-devil.png` | Velvet Devil app icon and favicon, derived from the supplied crest image. |
+| `public/velvet-devil-menu.png` | Supplied Velvet Devil Infernal Crest artwork and Control Centre menu preview. |
 
 For WhatsApp `.menu` image delivery, add the image through the Control Center's menu assets or register an HTTPS image in the runtime menu asset pool.

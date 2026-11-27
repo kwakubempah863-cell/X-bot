@@ -1,0 +1,1 @@
+import{T as o}from"./tenants-page-BBFvun6R.js";import"./index-DAkIefkj.js";import"./button-8P3Z0KFb.js";import"./refresh-cw-IdIcEgb0.js";import"./createLucideIcon-DpRtrBBr.js";import"./users-CVGjTa4d.js";import"./log-out-ChWOUOfp.js";const a=o;export{a as component};

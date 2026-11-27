@@ -362,7 +362,7 @@ export class WhatsAppRuntime {
 
       const sock = makeWASocket({
         auth: state,
-        browser: Browsers.ubuntu('X Bot'),
+        browser: Browsers.ubuntu('Velvet Devil'),
         printQRInTerminal: false,
         version: version || [4, 23, 9],
         qrTimeout: 120_000,

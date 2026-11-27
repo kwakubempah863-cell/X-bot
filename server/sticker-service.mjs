@@ -3,13 +3,13 @@
 /* -------------------------------------------------------------------------- */
 
 import { spawn } from 'node:child_process'
-import { tmpdir } from 'node:os'
-import { promises as fsp } from 'node:fs'
 
 const MAX_DIM = 512
 const MAX_SECONDS = 6
 const TARGET_MAX_BYTES = 500 * 1024
 const MAX_INPUT_BYTES = 15 * 1024 * 1024
+const MAX_OUTPUT_BYTES = 5 * 1024 * 1024
+const MAX_STDERR_BYTES = 64 * 1024
 const FFMPEG_TIMEOUT_MS = 60000
 
 class StickerError extends Error {
@@ -27,56 +27,91 @@ function ffmpegPath() {
 function runFfmpegArgs(args, inputBuffer = null, timeoutMs = FFMPEG_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const ffmpeg = spawn(ffmpegPath(), args, {
-      stdio: inputBuffer ? ['pipe', 'pipe', 'pipe'] : 'pipe'
+      stdio: ['pipe', 'pipe', 'pipe']
     })
 
     let stdout = []
-    let stderr = []
-    let timeoutId
+    let stdoutBytes = 0
+    let stderr = Buffer.alloc(0)
+    let settled = false
+    const finish = (error, output) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutId)
+      if (error) reject(error)
+      else resolve(output)
+    }
 
-    ffmpeg.stdout.on('data', (d) => stdout.push(d))
-    ffmpeg.stderr.on('data', (d) => stderr.push(d))
+    const timeoutId = setTimeout(() => {
+      ffmpeg.kill('SIGKILL')
+      finish(new StickerError('CONVERSION_FAILED', 'ffmpeg timed out'))
+    }, timeoutMs)
 
     ffmpeg.on('close', (code) => {
-      clearTimeout(timeoutId)
+      if (settled) return
       if (code === 0) {
-        resolve(Buffer.concat(stdout))
+        finish(null, Buffer.concat(stdout))
       } else {
-        reject(new StickerError('CONVERSION_FAILED', Buffer.concat(stderr).toString().trim() || `ffmpeg exited with code ${code}`))
+        finish(new StickerError(
+          'CONVERSION_FAILED',
+          stderr.toString().trim() || `ffmpeg exited with code ${code}`
+        ))
       }
     })
 
     ffmpeg.on('error', (err) => {
-      clearTimeout(timeoutId)
       if (err.code === 'ENOENT') {
-        reject(new StickerError('FFMPEG_MISSING', 'ffmpeg binary not found on PATH'))
+        finish(new StickerError('FFMPEG_MISSING', 'ffmpeg binary not found on PATH'))
       } else {
-        reject(new StickerError('CONVERSION_FAILED', err.message))
+        finish(new StickerError('CONVERSION_FAILED', err.message))
+      }
+    })
+
+    ffmpeg.stdout.on('data', (chunk) => {
+      if (settled) return
+      stdoutBytes += chunk.length
+      if (stdoutBytes > MAX_OUTPUT_BYTES) {
+        ffmpeg.kill('SIGKILL')
+        finish(new StickerError('TOO_LARGE', 'Converted sticker exceeded the output size limit'))
+        return
+      }
+      stdout.push(chunk)
+    })
+
+    ffmpeg.stderr.on('data', (chunk) => {
+      stderr = Buffer.concat([stderr, chunk]).subarray(-MAX_STDERR_BYTES)
+    })
+
+    ffmpeg.stdin.on('error', (err) => {
+      if (err.code !== 'EPIPE') {
+        ffmpeg.kill('SIGKILL')
+        finish(new StickerError('CONVERSION_FAILED', err.message))
       }
     })
 
     if (inputBuffer) {
-      ffmpeg.stdin.write(inputBuffer)
+      try {
+        ffmpeg.stdin.end(inputBuffer)
+      } catch (error) {
+        ffmpeg.kill('SIGKILL')
+        finish(new StickerError('CONVERSION_FAILED', error.message))
+      }
+    } else {
       ffmpeg.stdin.end()
     }
-
-    timeoutId = setTimeout(() => {
-      ffmpeg.kill('SIGKILL')
-      reject(new StickerError('CONVERSION_FAILED', 'ffmpeg timed out'))
-    }, timeoutMs)
   })
 }
 
-function buildStaticArgs(inputBuffer) {
+function buildStaticArgs(quality = 60) {
   return [
     '-i', 'pipe:0',
     '-vf', `scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba`,
-    '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60',
+    '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(quality),
     '-f', 'webp', '-y', 'pipe:1'
   ]
 }
 
-function buildAnimatedArgs(inputBuffer) {
+function buildAnimatedArgs() {
   return [
     '-i', 'pipe:0',
     '-t', String(MAX_SECONDS),
@@ -86,7 +121,7 @@ function buildAnimatedArgs(inputBuffer) {
   ]
 }
 
-function buildAnimatedLowQualityArgs(inputBuffer) {
+function buildAnimatedLowQualityArgs() {
   return [
     '-i', 'pipe:0',
     '-t', String(MAX_SECONDS),
@@ -110,17 +145,26 @@ async function toSticker(buffer, { animated = false } = {}) {
 
   // Primary attempt (in-memory piping)
   try {
-    const args = animated ? buildAnimatedArgs(buffer) : buildStaticArgs(buffer)
+    const args = animated ? buildAnimatedArgs() : buildStaticArgs()
     result = await runFfmpegArgs(args, buffer)
   } catch (err) {
     lastError = err
     if (err.code === 'FFMPEG_MISSING') throw err
   }
 
+  if (!animated && result && result.length > TARGET_MAX_BYTES) {
+    try {
+      const retryResult = await runFfmpegArgs(buildStaticArgs(40), buffer)
+      if (retryResult.length < result.length) result = retryResult
+    } catch {
+      // Keep the first result and report the size limit below.
+    }
+  }
+
   // If animated result too large, retry with lower quality
   if (animated && result && result.length > TARGET_MAX_BYTES) {
     try {
-      const lowArgs = buildAnimatedLowQualityArgs(buffer)
+      const lowArgs = buildAnimatedLowQualityArgs()
       const retryResult = await runFfmpegArgs(lowArgs, buffer)
       if (retryResult.length <= TARGET_MAX_BYTES) {
         result = retryResult
@@ -132,12 +176,15 @@ async function toSticker(buffer, { animated = false } = {}) {
     }
   }
 
-  if (!result) {
+  if (!result || result.length === 0) {
     throw lastError || new StickerError('CONVERSION_FAILED', 'ffmpeg produced no output')
   }
 
-  if (result.length > TARGET_MAX_BYTES && animated) {
-    throw new StickerError('TOO_LARGE', `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit`)
+  if (result.length > TARGET_MAX_BYTES) {
+    throw new StickerError(
+      'TOO_LARGE',
+      `${animated ? 'Animated' : 'Static'} sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit`
+    )
   }
 
   return result

@@ -24,7 +24,7 @@ interface ShellProps {
   children: ReactNode
 }
 
-export function Shell({ sidebar, appName = 'App', children }: ShellProps) {
+export function Shell({ sidebar, appName = 'Velvet Devil', children }: ShellProps) {
   const [open, setOpen] = useState(false)
 
   return (

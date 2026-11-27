@@ -1,9 +1,10 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 import { PDFDocument } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
-import { getSong, searchSong } from 'genius-lyrics-api'
 import speedTest from 'speedtest-net'
 import { getSystemStats } from './utils/stats.mjs'
 
@@ -703,6 +704,60 @@ register(
   }
 )
 
+async function embedMp3Thumbnail(mp3Buffer, thumbnailBuffer) {
+  if (!mp3Buffer?.length || !thumbnailBuffer?.length) return mp3Buffer
+
+  let workDir = null
+  try {
+    workDir = await mkdtemp(join(tmpdir(), 'velvet-play-'))
+    const inputPath = join(workDir, 'input.mp3')
+    const coverPath = join(workDir, 'cover.jpg')
+    const outputPath = join(workDir, 'output.mp3')
+
+    await writeFile(inputPath, mp3Buffer)
+    await writeFile(coverPath, thumbnailBuffer)
+
+    await new Promise((resolve, reject) => {
+      const ffmpeg = spawn(
+        process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg',
+        [
+          '-y',
+          '-i', inputPath,
+          '-i', coverPath,
+          '-map', '0:a',
+          '-map', '1:v',
+          '-c', 'copy',
+          '-id3v2_version', '3',
+          '-metadata:s:v', 'title=Album cover',
+          '-metadata:s:v', 'comment=Cover (front)',
+          '-disposition:v:0', 'attached_pic',
+          outputPath
+        ],
+        { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
+      )
+
+      let errorOutput = ''
+      ffmpeg.stderr.on('data', (chunk) => {
+        errorOutput = `${errorOutput}${chunk.toString()}`.slice(-12000)
+      })
+      ffmpeg.on('error', reject)
+      ffmpeg.on('close', (code) => {
+        if (code === 0) resolve('')
+        else reject(new Error(errorOutput.trim().slice(-500) || `ffmpeg exited with code ${code}`))
+      })
+    })
+
+    const finalBuffer = await readFile(outputPath)
+    if (!finalBuffer.length) throw new Error('FFmpeg produced an empty MP3')
+    return finalBuffer
+  } catch (error) {
+    console.warn('[X PLAY] Failed to embed thumbnail:', error?.message || error)
+    return mp3Buffer
+  } finally {
+    if (workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
 register(
   'cmds',
   {
@@ -1019,7 +1074,7 @@ register(
     const s = runtime.getStatus()
 
     return [
-      `🤖 *X STATUS*`,
+      `🤖 *VELVET DEVIL STATUS*`,
       `Connection: ${s.status}`,
       `Mode: ${getBotMode().toUpperCase()}`,
       `Session: ${s.connectedJid || 'not connected'}`,
@@ -5776,61 +5831,147 @@ register(
       return '❌ Genius lyrics search is unavailable: GENIUS_ACCESS_TOKEN is not configured.'
     }
 
-    const geniusOptions = {
-      title,
-      artist,
-      apiKey: geniusToken,
-      optimizeQuery: true
-    }
-    let song
+    const searchQuery = artist && title
+      ? `${title} ${artist}`
+      : title || query
+    console.log('[X LYRICS] Genius search query:', searchQuery)
+
+    let lyrics = ''
+    let albumArt = video?.thumbnail || ''
+    let fallbackArtist = artist
+    let fallbackTitle = title
     try {
-      song = await getSong(geniusOptions)
+      const searchResponse = await fetch(
+        `https://api.genius.com/search?q=${encodeURIComponent(searchQuery)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${geniusToken}`
+          },
+          signal: AbortSignal.timeout(15000)
+        }
+      )
+      if (!searchResponse.ok) {
+        throw new Error(`Genius search failed with status ${searchResponse.status}`)
+      }
+
+      const searchData = await searchResponse.json()
+      const match = searchData?.response?.hits?.find((hit) =>
+        hit?.type === 'song' && hit?.result?.url
+      )?.result
+
+      if (!match?.url) {
+        console.log('[X LYRICS] Genius URL: not found')
+        console.log('[X LYRICS] Lyrics found: false')
+        return '❌ Could not find lyrics for this track.'
+      }
+
+      const geniusSongUrl = new URL(match.url)
+      if (
+        geniusSongUrl.protocol !== 'https:' ||
+        !/(^|\.)genius\.com$/i.test(geniusSongUrl.hostname)
+      ) {
+        throw new Error('Genius returned an invalid song URL')
+      }
+
+      console.log('[X LYRICS] Genius URL:', geniusSongUrl.toString())
+      fallbackArtist =
+        match.artist_names ||
+        match.primary_artist?.name ||
+        artist ||
+        'Unknown artist'
+      fallbackTitle = match.title || title || query
+      albumArt =
+        match.song_art_image_thumbnail_url ||
+        match.header_image_thumbnail_url ||
+        albumArt
+
+      const pageResponse = await fetch(geniusSongUrl.toString(), {
+        headers: { 'user-agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(15000)
+      })
+      if (!pageResponse.ok) {
+        throw new Error(`Genius page request failed with status ${pageResponse.status}`)
+      }
+
+      const html = await pageResponse.text()
+      const $ = cheerio.load(html)
+      lyrics = $('div[data-lyrics-container="true"]')
+        .map((_, element) => {
+          const containerHtml = $(element).html() || ''
+          const withLineBreaks = containerHtml
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/(?:p|div)>/gi, '\n')
+          return cheerio
+            .load(`<div>${withLineBreaks}</div>`)('div')
+            .first()
+            .text()
+        })
+        .get()
+        .join('\n')
+
+      console.log('[X LYRICS] Lyrics found:', Boolean(lyrics.trim()))
     } catch (error) {
-      console.warn('[X LYRICS] Genius song lookup failed:', error?.message || error)
+      console.warn('[X LYRICS] Genius lookup failed:', error?.message || error)
+      console.log('[X LYRICS] Lyrics found: false')
     }
 
-    let lyrics = String(song?.lyrics || '').trim()
-    let albumArt = song?.albumArt || ''
     if (!lyrics) {
-      try {
-        const searchResults = await searchSong(geniusOptions)
-        const match = searchResults?.[0]
-        if (match?.url) {
-          const songUrl = new URL(match.url)
-          if (
-            songUrl.protocol !== 'https:' ||
-            !/(^|\.)genius\.com$/i.test(songUrl.hostname)
-          ) {
-            throw new Error('Genius returned an invalid song URL')
-          }
+      const cleanFallbackValue = (value) => String(value || '')
+        .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+        .replace(/\b(?:official(?:\s+(?:music\s+)?(?:video|audio))?|music\s+video|video|audio|lyrics?|hd|4k)\b/gi, ' ')
+        .replace(/\s+-\s+(?:topic|vevo)$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
 
-          const response = await fetch(songUrl.toString(), {
-            headers: { 'user-agent': 'Mozilla/5.0' },
+      const fallbackCandidates = []
+      const artistCandidate = cleanFallbackValue(fallbackArtist)
+      const titleCandidate = cleanFallbackValue(fallbackTitle)
+
+      if (
+        artistCandidate &&
+        artistCandidate !== 'Unknown artist' &&
+        titleCandidate
+      ) {
+        fallbackCandidates.push([artistCandidate, titleCandidate])
+      }
+      if (
+        titleCandidate &&
+        artistCandidate &&
+        artistCandidate !== 'Unknown artist'
+      ) {
+        fallbackCandidates.push([titleCandidate, artistCandidate])
+      }
+
+      const uniqueCandidates = []
+      const seenCandidates = new Set()
+      for (const [candidateArtist, candidateTitle] of fallbackCandidates) {
+        const key = `${candidateArtist.toLowerCase()}::${candidateTitle.toLowerCase()}`
+        if (!seenCandidates.has(key)) {
+          seenCandidates.add(key)
+          uniqueCandidates.push([candidateArtist, candidateTitle])
+        }
+      }
+
+      for (const [candidateArtist, candidateTitle] of uniqueCandidates) {
+        try {
+          const fallbackUrl = `https://api.lyrics.ovh/v1/${encodeURIComponent(candidateArtist)}/${encodeURIComponent(candidateTitle)}`
+          const fallbackResponse = await fetch(fallbackUrl, {
             signal: AbortSignal.timeout(15000)
           })
-          if (!response.ok) {
-            throw new Error(`Genius page request failed with status ${response.status}`)
-          }
+          if (!fallbackResponse.ok) continue
 
-          const html = await response.text()
-          const $ = cheerio.load(html)
-          lyrics = $('div[data-lyrics-container="true"]')
-            .map((_, element) => {
-              const containerHtml = $(element).html() || ''
-              const withLineBreaks = containerHtml
-                .replace(/<br\s*\/?>/gi, '\n')
-                .replace(/<\/(?:p|div)>/gi, '\n')
-              return cheerio
-                .load(`<div>${withLineBreaks}</div>`)('div')
-                .first()
-                .text()
-            })
-            .get()
-            .join('\n')
-          albumArt = match.albumArt || albumArt
+          const fallbackData = await fallbackResponse.json()
+          const candidateLyrics = String(fallbackData?.lyrics || '').trim()
+          if (candidateLyrics) {
+            lyrics = candidateLyrics
+            console.log('[X LYRICS] Fallback lyrics found:', candidateArtist
+              ? `${candidateArtist} - ${candidateTitle}`
+              : candidateTitle)
+            break
+          }
+        } catch (error) {
+          console.warn('[X LYRICS] Lyrics fallback failed:', error?.message || error)
         }
-      } catch (error) {
-        console.warn('[X LYRICS] Genius page fallback failed:', error?.message || error)
       }
     }
 
@@ -5838,33 +5979,62 @@ register(
       return '❌ Could not find lyrics for this track.'
     }
 
-    const cleanLyrics = lyrics
-      .replace(/\r\n?/g, '\n')
-      .replace(/\[[^\]]*\]|\([^)]*\)/g, '')
+    const rawLyrics = lyrics.replace(/\r\n?/g, '\n')
+    const cleanLyrics = rawLyrics
+      .replace(/^Paroles de la chanson .* par .*\r?\n+/i, '')
       .replace(/\bhttps?:\/\/\S+|www\.\S+/gi, '')
       .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
+      .map((line) => {
+        const trimmed = line.trim()
+        if (!trimmed) return ''
+        if (trimmed.startsWith('[') || trimmed[0] === trimmed[0].toUpperCase()) {
+          return trimmed
+        }
+        return trimmed.replace(/\b\w/g, (letter) => letter.toUpperCase())
+      })
       .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
       .trim()
 
     if (!cleanLyrics) {
       return '❌ Lyrics were found, but no readable lyrics remained after cleanup.'
     }
 
-    const caption = `🎤 **${title}**\n👤 ${artist || 'Unknown artist'}\n\n${cleanLyrics}`
+    let displayLyrics = cleanLyrics
+    if (displayLyrics.length > 3500) {
+      const maxLength = 3300
+      const cutPoint = displayLyrics.lastIndexOf('\n', maxLength)
+      const safeCut = cutPoint > maxLength * 0.75 ? cutPoint : maxLength
+      displayLyrics = `${displayLyrics.slice(0, safeCut).trimEnd()}\n\n... *(truncated)*`
+    }
+
+    const finalMessage = [
+      '╬════════════════════════════╬',
+      '   🥀 V E L V E T   L Y R I C S 🥀',
+      '╬════════════════════════════╬',
+      '',
+      `🎤 *${title.toUpperCase()}*`,
+      `👤 ${artist || 'Unknown artist'}`,
+      '🩸 _Provided by Genius_',
+      '',
+      displayLyrics,
+      '',
+      '╬────────────────────────────╬',
+      '» Powered by Velvet Devil 🍷'
+    ].join('\n')
+
     const imageUrl = albumArt || video?.thumbnail
 
     if (imageUrl && group?.group_id && runtime?.safeSendMessage) {
       await runtime.safeSendMessage(
         group.group_id,
-        { image: { url: imageUrl }, caption },
+        { image: { url: imageUrl }, caption: finalMessage },
         { label: 'lyrics card' }
       )
       return null
     }
 
-    return caption
+    return finalMessage
   }
 )
 
@@ -6048,7 +6218,7 @@ export async function handleMangaSelection({ runtime, group, sender, args }) {
         const res = await fetch(pageUrl, {
           headers: {
             accept: 'image/*',
-            'user-agent': 'X-Bot/1.0'
+            'user-agent': 'Velvet-Devil/1.0'
           }
         })
 
@@ -6144,93 +6314,101 @@ register(
     description: 'Search a song and send it as MP3',
     usage: '.play <song name>'
   },
-  async ({ runtime, group, args }) => {
+  async ({ runtime, group, sender, args, message }) => {
     const query = Array.isArray(args) ? args.join(' ').trim() : ''
+    const jid = group?.group_id || sender || message?.key?.remoteJid
 
     if (!query) {
       return [
-        `🎵 *X PLAY*`,
-        ``,
-        `Usage: .play <song name>`,
-        ``,
-        `Example:`,
+        '╬════════════════════════════╬',
+        '   🥀 V E L V E T   D E V I L 🥀',
+        '╬════════════════════════════╬',
+        '',
+        '🎵 *Usage:* .play <song name>',
+        '',
+        'Example:',
         `.play Blinding Lights The Weeknd`
       ].join('\n')
     }
 
     if (!runtime?.sock?.sendMessage) {
-      return '❌ WhatsApp is not connected. Please try again when X is online.'
+      return '╬════════════════════════════╬\n🥀 *VELVET DEVIL*\n╬════════════════════════════╬\n\n❌ WhatsApp is not connected.\n🩸 _The Devil cannot play while offline._'
     }
 
     try {
-      await runtime.safeSendMessage(
-        group.group_id,
-        {
-          text: `🔎 Searching for:\n${query}`
-        },
-        { label: 'play search' }
-      )
-
-      const result = await playResolve(query)
+      const musicQuery = /\b(?:audio|lyrics|official|music)\b/i.test(query)
+        ? query
+        : `${query} audio`
+      const result = await playResolve(musicQuery)
 
       if (!result) throw new Error('NO_RESULTS')
 
       const duration = Number(result.duration) || 0
       const minutes = Math.floor(duration / 60)
       const seconds = String(Math.floor(duration % 60)).padStart(2, '0')
-
-      await runtime.safeSendMessage(
-        group.group_id,
-        {
-          text: [
-            `🎵 *X PLAY*`,
-            ``,
-            `Title: ${result.title || 'Unknown'}`,
-            `Artist: ${result.artist || 'Unknown'}`,
-            `Duration: ${minutes}:${seconds}`,
-            ``,
-            `⬇️ Preparing MP3...`
-          ].join('\n')
-        },
-        { label: 'play preparing' }
-      )
+      const title = String(result.title || 'Unknown').trim()
+      const artist = String(result.artist || 'Unknown').trim()
+      const durationText = `${minutes}:${seconds}`
 
       if (!result.buffer) throw new Error('EMPTY_OUTPUT')
 
-      const audio = Buffer.isBuffer(result.buffer)
+      const mp3Buffer = Buffer.isBuffer(result.buffer)
         ? result.buffer
         : Buffer.from(result.buffer)
 
-      if (!audio.length) throw new Error('EMPTY_OUTPUT')
+      if (!mp3Buffer.length) throw new Error('EMPTY_OUTPUT')
 
-      if (audio.length > 15 * 1024 * 1024) {
-        return '❌ Song is too large for WhatsApp (15MB limit).'
+      if (mp3Buffer.length > 15 * 1024 * 1024) {
+        throw new Error('FILE_TOO_LARGE')
       }
 
-      if (result.thumbnailBuffer?.length) {
-        try {
-          await runtime.safeSendMessage(
-            group.group_id,
-            {
-              image: result.thumbnailBuffer,
-              caption: `🎵 ${result.title || 'Unknown'}\n${result.artist || 'Unknown'}`
-            },
-            { label: 'play thumbnail' }
-          )
-        } catch (error) {
-          console.warn('[X PLAY] thumbnail send failed:', error?.message || error)
+      const captionText = [
+        '╬════════════════════════════╬',
+        '   🥀 V E L V E T   D E V I L 🥀',
+        '╬════════════════════════════╬',
+        '',
+        `🎵 *Title:* ${title}`,
+        `👤 *Artist:* ${artist}`,
+        `⏱️ *Duration:* ${durationText}`,
+        '',
+        '🩸 _"A quick end is a mercy the Devil rarely gives."_',
+        '╬════════════════════════════╬'
+      ].join('\n')
+
+      await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message })
+
+      let thumbnailBuffer = null
+      try {
+        if (result.thumbnailBuffer?.length) {
+          thumbnailBuffer = result.thumbnailBuffer
         }
+        const thumbnailUrl = result.thumbnailUrl || result.thumbnail
+        if (thumbnailUrl) {
+          const thumbRes = await fetch(thumbnailUrl, {
+            signal: AbortSignal.timeout(15000)
+          })
+          if (thumbRes.ok) {
+            thumbnailBuffer = Buffer.from(await thumbRes.arrayBuffer())
+          }
+        }
+      } catch (error) {
+        console.warn('[X PLAY] Failed to download thumbnail:', error?.message || error)
       }
 
-      await runtime.safeSendMessage(
-        group.group_id,
-        {
-          audio,
-          mimetype: 'audio/mpeg',
-          fileName: result.fileName || `${result.artist || 'Unknown'} - ${result.title || 'Audio'}.mp3`
-        },
-        { label: 'play audio result' }
-      )
+      const audioPayload = {
+        audio: mp3Buffer,
+        mimetype: 'audio/mpeg',
+        ptt: false,
+        fileName: `${title}.mp3`
+      }
+      if (thumbnailBuffer) {
+        audioPayload.jpegThumbnail = thumbnailBuffer
+      }
+
+      const finalMp3Buffer = await embedMp3Thumbnail(mp3Buffer, thumbnailBuffer)
+      audioPayload.audio = finalMp3Buffer
+
+      await runtime.sock.sendMessage(jid, audioPayload, { quoted: message })
 
       return null
     } catch (error) {
@@ -6255,12 +6433,22 @@ register(
 
       const message =
         messages[errorCode] ||
-        '❌ X could not prepare that song. Please try another search.'
+        '❌ Velvet Devil could not prepare that song. Please try another search.'
 
       try {
         await runtime.safeSendMessage(
-          group.group_id,
-          { text: message },
+          jid,
+          {
+            text: [
+              '╬════════════════════════════╬',
+              '   🥀 V E L V E T   D E V I L 🥀',
+              '╬════════════════════════════╬',
+              '',
+              message,
+              '',
+              '╬════════════════════════════╬'
+            ].join('\n')
+          },
           { label: 'play error' }
         )
       } catch (sendError) {
@@ -7704,58 +7892,64 @@ export function commandList() {
    ─────────────────────── */
 
 const handleSticker = async (ctx, args) => {
-  const { runtime, group, message, sender } = ctx
-
-  // 1. Normalize command content
+  const { runtime, group, message, mentions = [] } = ctx
   const commandContent = normalizeMessageContent(message?.message) || message?.message || {}
-
-  // 2. Check for attached media
   const attachedMediaKey = ['imageMessage', 'videoMessage'].find(key => commandContent[key])
-
-  // 3. Check for quoted media
   const replyContextInfo = message?.message?.extendedTextMessage?.contextInfo || null
   const quotedId = replyContextInfo?.stanzaId
-  const cachedMsg = quotedId ? runtime.getMessage?.(group?.group_id, quotedId) : null
-  const cachedQuotedMessage = cachedMsg?.message || cachedMsg
-  const cachedQuotedContent = normalizeMessageContent(cachedQuotedMessage) || cachedQuotedMessage || {}
+  const cachedQuotedMessage = quotedId
+    ? runtime.getStoredMessage?.(group?.group_id, quotedId)
+    : null
+  const cachedQuotedContent =
+    normalizeMessageContent(cachedQuotedMessage?.message) ||
+    cachedQuotedMessage?.message ||
+    {}
   const quotedMediaKey = ['imageMessage', 'videoMessage'].find(key => cachedQuotedContent[key])
-
-  // 4. Determine final media source
   const isQuoted = !!quotedMediaKey
   const mediaKeyFinal = isQuoted ? quotedMediaKey : attachedMediaKey
+  const mediaSourceMessage = isQuoted ? cachedQuotedMessage : message
   const mediaContent = isQuoted ? cachedQuotedContent : commandContent
 
-  // 5. Error out if no media is found
-  if (!mediaKeyFinal && !args?.length) {
+  if (!mediaKeyFinal) {
+    if (args?.length || mentions.length) {
+      return '❌ URLs and user mentions are not supported. Reply to an image/video or attach one with `.sticker`.'
+    }
     return {
       text: [
         '╬───「 🩸 STICKER 」───╬',
         '│ Converts images, gifs & videos to WhatsApp stickers.',
-        '│ Reply to media or attach it with .sticker',
+        '│ Reply to an image/video or attach it with .sticker',
         '╬──────────────────────╬'
       ].join('\n')
     }
   }
 
-  // Download media
-  const mediaBuffer = await downloadMediaMessage({ message: mediaContent }, 'buffer', {})
+  let mediaBuffer
+  try {
+    mediaBuffer = await downloadMediaMessage(mediaSourceMessage, 'buffer', {})
+  } catch (error) {
+    console.warn('[X STICKER] media download failed:', error?.message || error)
+    return '❌ Could not download that media. Try replying to it again or reattaching it.'
+  }
 
-  // Detect animation
-  const isAnimated = Boolean(
-    mediaContent?.videoMessage || mediaContent?.imageMessage?.isAnimated || false
-  )
+  const isAnimated =
+    mediaKeyFinal === 'videoMessage' ||
+    mediaContent?.imageMessage?.isAnimated === true
 
-  // Convert to WEBP
-  const webpBuffer = await toSticker(mediaBuffer, { animated: isAnimated })
+  let webpBuffer
+  try {
+    webpBuffer = await toSticker(mediaBuffer, { animated: isAnimated })
+  } catch (error) {
+    console.warn('[X STICKER] media conversion failed:', error?.message || error)
+    if (error?.code === 'FFMPEG_MISSING') {
+      return '❌ Sticker conversion is unavailable because FFmpeg is not installed.'
+    }
+    return `❌ ${error?.message || 'Could not convert that media into a sticker.'}`
+  }
 
-  // Send sticker
-  await runtime.sock.sendMessage(
-    group.group_id,
-    { sticker: webpBuffer },
-    { quotedMessageId: message?.key?.id }
-  )
+  const jid = group?.group_id || message?.key?.remoteJid
+  await runtime.sock.sendMessage(jid, { sticker: webpBuffer }, { quoted: message })
 
-  // Auto-delete command message
   if (message?.key) {
     try {
       await runtime.sock.sendMessage(group.group_id, { delete: message.key })
@@ -7772,7 +7966,7 @@ register(
   {
     category: 'media',
     description: '💬 Turn an image/gif/video into a WhatsApp sticker',
-    usage: '.sticker <@user|url> | .s <@user|url> | .s (reply to media)',
+    usage: '.sticker (reply to image/video or attach image/video)',
     aliases: ['s']
   },
   handleSticker

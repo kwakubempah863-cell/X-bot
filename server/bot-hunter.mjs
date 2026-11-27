@@ -1,5 +1,5 @@
 /*
- * X Bot Hunter
+ * Velvet Devil rival hunter
  *
  * Cinematic bot-vs-bot extermination. Detects rival bots
  * (buttons/list/template messages, branded pushNames, rival

@@ -182,16 +182,16 @@ function LoginScreen({
     <div className="flex min-h-dvh items-center justify-center bg-background px-6">
       <Card className="w-full max-w-md border-primary/25">
         <CardHeader>
-          <div className="mb-3 flex size-14 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_22px_rgba(0,212,255,0.22)]">
+          <div className="mb-3 flex size-14 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_22px_rgba(190,18,60,0.22)]">
             <img
-              src="/x-icon.png"
-              alt="X Bot"
+              src="/velvet-devil.png"
+              alt="Velvet Devil"
               className="h-full w-full object-cover"
             />
           </div>
           <CardTitle className="font-serif text-3xl">Velvet Devil Control Centre</CardTitle>
           <p className="text-sm text-muted-foreground">
-            Local access for the live X WhatsApp runtime.
+            Local access for the live Velvet Devil WhatsApp runtime.
           </p>
         </CardHeader>
         <CardContent>
@@ -482,10 +482,10 @@ function ControlCenter() {
       <header className="border-b border-border/80 bg-background/90 px-5 py-4 backdrop-blur md:px-8">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex size-10 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_18px_rgba(0,212,255,0.2)]">
+            <div className="flex size-10 items-center justify-center overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-[0_0_18px_rgba(190,18,60,0.2)]">
               <img
-                src="/x-icon.png"
-                alt="X Bot"
+                src="/velvet-devil.png"
+                alt="Velvet Devil"
                 className="h-full w-full object-cover"
               />
             </div>
@@ -556,7 +556,7 @@ function ControlCenter() {
               groups={liveGroups}
               commands={commands}
               images={images}
-              activeImage={activeImage?.url || "/x-menu.png"}
+              activeImage={activeImage?.url || "/velvet-devil-menu.png"}
               connect={connectRuntime}
               sync={sync}
               busy={runtimeBusy}
@@ -594,7 +594,7 @@ function ControlCenter() {
               upload={uploadImages}
               busy={uploadBusy}
               pick={handleFiles}
-              preview={activeImage?.url || "/x-menu.png"}
+              preview={activeImage?.url || "/velvet-devil-menu.png"}
             />
           )}
           {tab === "cmdimg" && isSuperAdmin && (
@@ -1360,7 +1360,7 @@ function MenuImages(p: {
                 e.currentTarget.value = "";
               }}
             />
-            <div className="rounded-2xl border border-primary/30 bg-background p-4 shadow-[0_0_25px_rgba(0,212,255,0.12)]">
+            <div className="rounded-2xl border border-primary/30 bg-background p-4 shadow-[0_0_25px_rgba(190,18,60,0.12)]">
               <Upload className="size-7 text-primary" />
             </div>
             <p className="mt-3 font-medium">

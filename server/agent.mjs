@@ -533,8 +533,8 @@ async function callProvider(system, user) {
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${apiKey}`,
-        'HTTP-Referer': 'https://x-bot.local',
-        'X-Title': 'X Bot'
+        'HTTP-Referer': 'https://velvet-devil.local',
+        'X-Title': 'Velvet Devil'
       },
       body: JSON.stringify({
         model,

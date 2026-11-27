@@ -1,12 +1,12 @@
 {
-  "name": "X Control Center",
-  "short_name": "X Control",
-  "description": "Control center for the X multifunctional WhatsApp bot.",
+  "name": "Velvet Devil Control Centre",
+  "short_name": "Velvet Devil",
+  "description": "Control centre for the Velvet Devil WhatsApp bot.",
   "start_url": "/app",
   "display": "standalone",
-  "background_color": "#05080d",
-  "theme_color": "#151a2d",
+  "background_color": "#090709",
+  "theme_color": "#9f1239",
   "icons": [
-    {"src": "/x-icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+    {"src": "/velvet-devil.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
   ]
 }
