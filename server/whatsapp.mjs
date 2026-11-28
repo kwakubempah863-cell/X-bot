@@ -362,12 +362,17 @@ export class WhatsAppRuntime {
 
       const sock = makeWASocket({
         auth: state,
-        browser: Browsers.ubuntu('Velvet Devil'),
+        browser: ['Chrome', 'Android', '15'],
         printQRInTerminal: false,
         version: version || [4, 23, 9],
         qrTimeout: 120_000,
 
-        getMessage: async () => undefined,
+        syncFullHistory: false,
+        fireInitQueries: false,
+        shouldIgnoreJid: (jid) => jid === 'status@broadcast',
+        shouldSyncHistoryMessage: () => false,
+        getMessage: async () => ({ conversation: '' }),
+        cachedGroupMetadata: async () => undefined,
         markOnlineOnConnect: false,
 
         connectTimeoutMs: 60_000,
