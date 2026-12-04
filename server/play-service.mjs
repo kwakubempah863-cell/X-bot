@@ -416,7 +416,7 @@ async function getMetadata(url) {
  * ----------------------------------------------------- */
 async function downloadAudio(url, outputPath) {
   const args = await buildBypassArgs([
-    '-f', 'bestaudio/best',
+    '-f', 'bestaudio/best/bv*+ba/b',
     '--extract-audio',
     '--audio-format', 'mp3',
     '--audio-quality', '128K',

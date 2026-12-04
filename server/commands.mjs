@@ -840,61 +840,58 @@ register(
     if (!query) {
       if (!commands.size) return 'No commands are registered.'
 
-      const allCommands = [...commands.values()]
-        .filter((c) => c?.name && c.name !== 'cmds') // hide .cmds itself to save space
-        .sort((a, b) => a.name.localeCompare(b.name))
+      const grouped = new Map()
+      for (const cmd of commands.values()) {
+        if (!cmd?.name || cmd.name === 'cmds') continue
+        const cat = String(cmd.category || 'other').toLowerCase()
+        if (!grouped.has(cat)) grouped.set(cat, [])
+        grouped.get(cat).push(cmd)
+      }
 
       const lines = [
-        ...header('VELVET ARSENAL — FULL LIST')
+        '╬════════════════════════════════════╬',
+        '   🥀 V E L V E T   A R S E N A L 🥀',
+        '╬════════════════════════════════════╬',
+        ''
       ]
 
-      for (const cmd of allCommands) {
-        const badges = []
-        if (cmd.admin) badges.push('🔐')
-        if (cmd.owner) badges.push('👑')
-        const badgeStr = badges.length ? ` ${badges.join('')}` : ''
+      // Sort categories by preferred order
+      const order = ['core', 'media', 'group', 'moderation', 'economy', 'games', 'ai', 'anime', 'manga', 'actions', 'utilities', 'owner', 'other']
+      const sortedCats = Array.from(grouped.keys()).sort((a, b) => {
+        const idxA = order.indexOf(a) === -1 ? 99 : order.indexOf(a)
+        const idxB = order.indexOf(b) === -1 ? 99 : order.indexOf(b)
+        return idxA - idxB
+      })
 
-        const cmdText = cmd.usage
-          ? cmd.usage.replace(/^[.!#$%^&*]+/, prefix)
-          : `${prefix}${cmd.name}`
+      for (const cat of sortedCats) {
+        const catCmds = grouped.get(cat).sort((a, b) => a.name.localeCompare(b.name))
 
-        const desc = cmd.description ? ` — ${cmd.description}` : ''
+        // Category header
+        lines.push(`╭─〔 ◈ ${cat.toUpperCase()} 〕`)
 
-        lines.push(`│ ${cmdText}${badgeStr}${desc}`)
-      }
+        // Format command names in columns (e.g., `│ .ping   .menu   .help`)
+        let currentLine = '│ '
+        for (const cmd of catCmds) {
+          const badge = cmd.admin ? '🔐' : cmd.owner ? '👑' : ''
+          const cmdStr = `${prefix}${cmd.name}${badge} `
 
-      lines.push('')
-      lines.push(`» Total: ${allCommands.length} commands.`)
-
-      const fullText = lines.join('\n')
-
-      // WhatsApp limit is 4096. We'll chunk at 3500 to be safe.
-      if (fullText.length <= 3500) {
-        return fullText
-      }
-
-      const chunks = []
-      let currentChunk = ''
-
-      for (const line of lines) {
-        if (currentChunk.length + line.length + 1 > 3500) {
-          chunks.push(currentChunk)
-          currentChunk = line
-        } else {
-          currentChunk += (currentChunk ? '\n' : '') + line
+          if (currentLine.length + cmdStr.length > 35) {
+            lines.push(currentLine.trimEnd())
+            currentLine = '│ ' + cmdStr
+          } else {
+            currentLine += cmdStr
+          }
         }
-      }
-      if (currentChunk) chunks.push(currentChunk)
-      const paginated = chunks.map(
-        (chunk, index) => `📄 Part ${index + 1}/${chunks.length}\n\n${chunk}`
-      )
+        if (currentLine.trim() !== '│') lines.push(currentLine.trimEnd())
 
-      const jid = group?.group_id || sender
-      for (const text of paginated) {
-        await runtime.safeSendMessage(jid, { text })
+        lines.push('╰────────────────────')
+        lines.push('')
       }
 
-      return null
+      lines.push('╬════════════════════════════════════╬')
+      lines.push(`» Total: ${[...commands.values()].filter((c) => c.name !== 'cmds').length} commands.`)
+
+      return lines.join('\n')
     }
 
     if (grouped.has(query)) {
