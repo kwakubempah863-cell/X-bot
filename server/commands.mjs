@@ -873,7 +873,18 @@ register(
         return fullText
       }
 
-      const chunks = splitMessage(fullText)
+      const chunks = []
+      let currentChunk = ''
+
+      for (const line of lines) {
+        if (currentChunk.length + line.length + 1 > 3500) {
+          chunks.push(currentChunk)
+          currentChunk = line
+        } else {
+          currentChunk += (currentChunk ? '\n' : '') + line
+        }
+      }
+      if (currentChunk) chunks.push(currentChunk)
       const paginated = chunks.map(
         (chunk, index) => `📄 Part ${index + 1}/${chunks.length}\n\n${chunk}`
       )
