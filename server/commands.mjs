@@ -855,8 +855,27 @@ register(
         ''
       ]
 
-      // Sort categories by preferred order
-      const order = ['core', 'media', 'group', 'moderation', 'economy', 'games', 'ai', 'anime', 'manga', 'actions', 'utilities', 'owner', 'other']
+      const categoryIcons = {
+        core: '⚙️',
+        media: '🎵',
+        group: '👥',
+        moderation: '🛡️',
+        economy: '💰',
+        games: '🎮',
+        ai: '🤖',
+        anime: '🌸',
+        manga: '📚',
+        actions: '⚡',
+        utilities: '🧰',
+        owner: '👑',
+        other: '📦'
+      }
+
+      const order = [
+        'core', 'media', 'group', 'moderation', 'economy', 'games',
+        'ai', 'anime', 'manga', 'actions', 'utilities', 'owner', 'other'
+      ]
+
       const sortedCats = Array.from(grouped.keys()).sort((a, b) => {
         const idxA = order.indexOf(a) === -1 ? 99 : order.indexOf(a)
         const idxB = order.indexOf(b) === -1 ? 99 : order.indexOf(b)
@@ -865,24 +884,16 @@ register(
 
       for (const cat of sortedCats) {
         const catCmds = grouped.get(cat).sort((a, b) => a.name.localeCompare(b.name))
+        const icon = categoryIcons[cat] || '📦'
 
-        // Category header
-        lines.push(`╭─〔 ◈ ${cat.toUpperCase()} 〕`)
+        // Category header with icon
+        lines.push(`╭─〔 ${icon} ${cat.toUpperCase()} 〕`)
 
-        // Format command names in columns (e.g., `│ .ping   .menu   .help`)
-        let currentLine = '│ '
+        // One command per line
         for (const cmd of catCmds) {
-          const badge = cmd.admin ? '🔐' : cmd.owner ? '👑' : ''
-          const cmdStr = `${prefix}${cmd.name}${badge} `
-
-          if (currentLine.length + cmdStr.length > 35) {
-            lines.push(currentLine.trimEnd())
-            currentLine = '│ ' + cmdStr
-          } else {
-            currentLine += cmdStr
-          }
+          const badge = cmd.admin ? ' 🔐' : cmd.owner ? ' 👑' : ''
+          lines.push(`│ ${prefix}${cmd.name}${badge}`)
         }
-        if (currentLine.trim() !== '│') lines.push(currentLine.trimEnd())
 
         lines.push('╰────────────────────')
         lines.push('')
@@ -891,7 +902,14 @@ register(
       lines.push('╬════════════════════════════════════╬')
       lines.push(`» Total: ${[...commands.values()].filter((c) => c.name !== 'cmds').length} commands.`)
 
-      return lines.join('\n')
+      const finalText = lines.join('\n')
+
+      // If it exceeds WhatsApp limit (4096), return a warning for now
+      if (finalText.length > 4000) {
+        return '⚠️ The command list is currently too long to display in one message. Please use `.cmds <category>`.'
+      }
+
+      return finalText
     }
 
     if (grouped.has(query)) {
