@@ -313,8 +313,6 @@ function runProcess(
  * BYPASS: build yt-dlp args with all the tricks
  * ----------------------------------------------------- */
 async function buildBypassArgs(extra = []) {
-  const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
-
   const args = [
     '--no-warnings',
     '--no-playlist',
@@ -327,18 +325,32 @@ async function buildBypassArgs(extra = []) {
     '--file-access-retries', '10',
     '--extractor-retries', '5',
     '--socket-timeout', '30',
+    '--force-ipv4',
 
     /* Geo bypass */
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
-    /* Bypass age gate and consent */
-    '--extractor-args', 'youtube:player_client=android,ios,web,tv',
+    /* Age-gate consent. NOTE: no youtube:player_client is forced here. A
+       pinned client (android-only, ios,web, android,ios,web,tv, ...) returns
+       NO formats at all for many music videos in recent yt-dlp
+       ("Requested format is not available"), while the current defaults
+       pick working clients themselves. */
+    '--age-limit', '99',
   ];
 
-  /* Use exported YouTube cookies to bypass age restrictions */
-  if (existsSync(cookiesPath)) {
-    args.push('--cookies', cookiesPath);
+  /* Cookies are OPT-IN (X_PLAY_USE_COOKIES=1). Passing --cookies makes
+     yt-dlp 2026.x skip the `android`/`ios` clients (no cookie support),
+     breaking normal downloads. Only enable for age-restricted content,
+     with the web-client PO-token provider (bgutil on :4416) wired up. */
+  const useCookies = ['1', 'true', 'on', 'yes'].includes(
+    String(process.env.X_PLAY_USE_COOKIES || '').trim().toLowerCase(),
+  );
+  if (useCookies) {
+    const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
+    if (existsSync(cookiesPath)) {
+      args.push('--cookies', cookiesPath);
+    }
   }
 
   return args.concat(extra);
