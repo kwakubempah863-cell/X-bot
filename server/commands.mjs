@@ -765,7 +765,7 @@ register(
     description: 'List available commands by category',
     usage: '*cmds [category|command]'
   },
-  async ({ args }) => {
+  async ({ args, runtime, group, sender }) => {
     const prefix = String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
     const query = String(args?.[0] || '')
       .trim()
@@ -838,20 +838,52 @@ register(
     ]
 
     if (!query) {
-      if (!categories.length) return 'No command categories are registered.'
+      if (!commands.size) return 'No commands are registered.'
+
+      const allCommands = [...commands.values()]
+        .filter((c) => c?.name && c.name !== 'cmds') // hide .cmds itself to save space
+        .sort((a, b) => a.name.localeCompare(b.name))
 
       const lines = [
-        ...header('VELVET ARSENAL'),
-        '╭───「 CATEGORIES 」───',
-        ...categories.map((category) => {
-          const [icon, label] = styleFor(category)
-          return `│ ${icon} ${label} » ${prefix}cmds ${category}`
-        }),
-        '╰────────────────────',
-        '',
-        `» Type ${prefix}cmds <category> to view its commands.`
+        ...header('VELVET ARSENAL — FULL LIST')
       ]
-      return lines.join('\n')
+
+      for (const cmd of allCommands) {
+        const badges = []
+        if (cmd.admin) badges.push('🔐')
+        if (cmd.owner) badges.push('👑')
+        const badgeStr = badges.length ? ` ${badges.join('')}` : ''
+
+        const cmdText = cmd.usage
+          ? cmd.usage.replace(/^[.!#$%^&*]+/, prefix)
+          : `${prefix}${cmd.name}`
+
+        const desc = cmd.description ? ` — ${cmd.description}` : ''
+
+        lines.push(`│ ${cmdText}${badgeStr}${desc}`)
+      }
+
+      lines.push('')
+      lines.push(`» Total: ${allCommands.length} commands.`)
+
+      const fullText = lines.join('\n')
+
+      // WhatsApp limit is 4096. We'll chunk at 3500 to be safe.
+      if (fullText.length <= 3500) {
+        return fullText
+      }
+
+      const chunks = splitMessage(fullText)
+      const paginated = chunks.map(
+        (chunk, index) => `📄 Part ${index + 1}/${chunks.length}\n\n${chunk}`
+      )
+
+      const jid = group?.group_id || sender
+      for (const text of paginated) {
+        await runtime.safeSendMessage(jid, { text })
+      }
+
+      return null
     }
 
     if (grouped.has(query)) {
