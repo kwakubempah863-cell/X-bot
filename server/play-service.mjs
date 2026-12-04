@@ -333,7 +333,7 @@ async function buildBypassArgs(extra = []) {
     '--geo-bypass-country', GEO_COUNTRY,
 
     /* Bypass age gate and consent */
-    '--extractor-args', 'youtube:player_client=android',
+    '--extractor-args', 'youtube:player_client=ios,web',
   ];
 
   /* Use exported YouTube cookies to bypass age restrictions */
@@ -416,7 +416,7 @@ async function getMetadata(url) {
  * ----------------------------------------------------- */
 async function downloadAudio(url, outputPath) {
   const args = await buildBypassArgs([
-    '-f', 'bestaudio/best/bv*+ba/b',
+    '-f', 'ba/b',
     '--extract-audio',
     '--audio-format', 'mp3',
     '--audio-quality', '128K',
