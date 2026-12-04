@@ -106,6 +106,12 @@ import {
 
 import { huntIfRival } from './bot-hunter.mjs'
 
+const DEFAULT_PREFIX = String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
+
+function commandPrefixFor(group) {
+  const groupPrefix = String(group?.prefix || '').trim()
+  return groupPrefix && groupPrefix !== '.' ? groupPrefix : DEFAULT_PREFIX
+}
 
 /* -------------------------------------------------------------------------- */
 /* Reaction emoji resolver                                                    */
@@ -179,6 +185,10 @@ function safeFileName(str = '') {
 const SEND_MIN_DELAY_MS = 1500
 const SEND_MAX_JITTER_MS = 2500
 const SEND_PER_CHAT_PER_MIN = 10
+
+/* [DEDUP] — track processed message IDs to prevent double command execution */
+const processedMessages = new Set()
+const MAX_PROCESSED_MESSAGES = 5000
 
 const norm = v => String(v || '').trim().toLowerCase()
 const digits = v => String(v || '').replace(/\D/g, '')
@@ -370,13 +380,11 @@ export class WhatsAppRuntime {
         syncFullHistory: false,
         fireInitQueries: false,
         shouldIgnoreJid: (jid) => jid === 'status@broadcast',
-        shouldSyncHistoryMessage: () => false,
         getMessage: async () => ({ conversation: '' }),
-        cachedGroupMetadata: async () => undefined,
         markOnlineOnConnect: false,
 
-        connectTimeoutMs: 60_000,
-        defaultQueryTimeoutMs: 120_000,
+        connectTimeoutMs: 120000,
+        defaultQueryTimeoutMs: 180000,
         retryRequestDelayMs: 500
       })
 
@@ -743,6 +751,20 @@ export class WhatsAppRuntime {
             try {
               if (!this.isConnected()) break
 
+              /* [DEDUP] — skip duplicate message IDs (Baileys may fire notify + append) */
+              const msgId = message?.key?.id
+              if (msgId) {
+                if (processedMessages.has(msgId)) {
+                  console.log('[X DEDUPE] Skipping duplicate message:', msgId)
+                  continue
+                }
+                processedMessages.add(msgId)
+                if (processedMessages.size > MAX_PROCESSED_MESSAGES) {
+                  const firstItem = processedMessages.values().next().value
+                  processedMessages.delete(firstItem)
+                }
+              }
+
               try {
                 const normalized = normalizeMessageContent(message.message)
                 const innerKeys = normalized ? Object.keys(normalized) : []
@@ -996,7 +1018,7 @@ export class WhatsAppRuntime {
 
     const isGroup = String(chatId).endsWith('@g.us')
 
-    let antiviewMode = 'public'
+    let antiviewMode = 'silent'
     let group = null
 
     if (isGroup) {
@@ -1008,7 +1030,7 @@ export class WhatsAppRuntime {
         catch { return {} }
       })()
 
-      antiviewMode = settings.antiviewMode || 'public'
+      antiviewMode = settings.antiviewMode || 'silent'
 
       if (antiviewMode === 'off') return false
     }
@@ -1020,7 +1042,7 @@ export class WhatsAppRuntime {
 
     let buffer = null
     try {
-      buffer = await downloadViewOnce(unwrapped.node, unwrapped.type)
+      buffer = await downloadViewOnce(unwrapped.node, unwrapped.type, this.sock)
     } catch (error) {
       if (this.antideleteDebug) {
         console.warn(
@@ -1078,51 +1100,46 @@ export class WhatsAppRuntime {
       : unwrapped.type === 'audio' ? 'audio'
       : 'document'
 
-    const header = [
-      fromRevoke
-        ? '👁️ *VIEW-ONCE RECOVERED*'
-        : '👁️ *VIEW-ONCE CAPTURED*',
-      '',
-      `👤 Sender: *${senderName}*`,
-      deleterName && deleterName !== senderName
-        ? `🗑️ Deleted by: *${deleterName}*`
-        : null,
-      unwrapped.node?.caption
-        ? `📝 ${unwrapped.node.caption}`
-        : null,
-      '',
-      `_saved: ${bucket}/${fileName}_`
-    ]
-      .filter(Boolean)
-      .join('\n')
-
+    const caption = [
+      '╬═══════════════════════════╬',
+      '   🥀 V E L V E T   D E V I L 🥀',
+      '╬═══════════════════════════╬',
+  
+      '👁️ *VIEW-ONCE RECOVERED*',
+      `👤 *Sender:* ${senderName || 'Unknown'}`,
+      
+      '🩸 _"Nothing stays buried in the dark."_',
+      '╬═══════════════════════════╬'
+    ].join('\n')
     try {
-      if (isGroup && antiviewMode === 'admins' && !fromRevoke) {
-        const admins = this.listAdmins(chatId)
-        const targets = admins.map((a) => a.jid).filter(Boolean)
+      if (!(antiviewMode === 'silent' && !fromRevoke)) {
+        if (isGroup && antiviewMode === 'admins' && !fromRevoke) {
+          const admins = this.listAdmins(chatId)
+          const targets = admins.map((a) => a.jid).filter(Boolean)
 
-        if (!targets.length) {
-          await this.deliverViewOnceMedia(
-            chatId, kind, buffer, mime, header, unwrapped.node
-          )
-        } else {
-          for (const jid of targets) {
-            try {
-              await this.deliverViewOnceMedia(
-                jid, kind, buffer, mime, header, unwrapped.node
-              )
-            } catch (err) {
-              console.warn(
-                '[X VIEWONCE] admin DM failed:',
-                err?.message || err
-              )
+          if (!targets.length) {
+            await this.deliverViewOnceMedia(
+              chatId, kind, buffer, mime, caption, unwrapped.node
+            )
+          } else {
+            for (const jid of targets) {
+              try {
+                await this.deliverViewOnceMedia(
+                  jid, kind, buffer, mime, caption, unwrapped.node
+                )
+              } catch (err) {
+                console.warn(
+                  '[X VIEWONCE] admin DM failed:',
+                  err?.message || err
+                )
+              }
             }
           }
+        } else {
+          await this.deliverViewOnceMedia(
+            chatId, kind, buffer, mime, caption, unwrapped.node
+          )
         }
-      } else {
-        await this.deliverViewOnceMedia(
-          chatId, kind, buffer, mime, header, unwrapped.node
-        )
       }
 
       try {
@@ -1457,7 +1474,7 @@ export class WhatsAppRuntime {
       memberCount: participants.length,
       adminsCount: admins.length,
       rules: current?.rules || metadata.desc || null,
-      prefix: current?.prefix || '.',
+      prefix: commandPrefixFor(current),
       theme: current?.theme || 'X Dark',
       antiLink: !!current?.anti_link,
       antiSpam: !!current?.anti_spam,
@@ -2291,7 +2308,7 @@ export class WhatsAppRuntime {
     /* ====================================================================== */
 
     if (!group) {
-      const prefix = process.env.X_DEFAULT_PREFIX || '.'
+      const prefix = DEFAULT_PREFIX
 
       if (text.startsWith(prefix)) {
         const [dmCommandName, ...dmArgs] = text.slice(prefix.length).trim().split(/\s+/)
@@ -2401,7 +2418,7 @@ export class WhatsAppRuntime {
     if (
       sender &&
       text &&
-      !text.startsWith(group?.prefix || process.env.X_DEFAULT_PREFIX || '.')
+      !text.startsWith(commandPrefixFor(group))
     ) {
       try {
         learnFromMessage({
@@ -2710,7 +2727,7 @@ export class WhatsAppRuntime {
 
     if (!text) return
 
-    const prefix = group?.prefix || process.env.X_DEFAULT_PREFIX || '.'
+    const prefix = commandPrefixFor(group)
 
     if (!text.startsWith(prefix)) return
 

@@ -1,4 +1,4 @@
-import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises'
+﻿import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -643,7 +643,7 @@ async function menuText() {
     `│ ▸ Uptime: ${stats.botUptime}  🦇`,
     `│ ▸ Ping:   ${stats.botPing}  🌹`,
     '',
-    '» Type .cmds to view the Velvet Arsenal. «  🍷'
+    '» Type *cmds to view the Velvet Arsenal. «  🍷'
   ].join('\n')
 }
 
@@ -763,13 +763,13 @@ register(
   {
     category: 'core',
     description: 'List available commands by category',
-    usage: '.cmds [category|command]'
+    usage: '*cmds [category|command]'
   },
   async ({ args }) => {
-    const prefix = String(process.env.X_DEFAULT_PREFIX || '.').trim() || '.'
+    const prefix = String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
     const query = String(args?.[0] || '')
       .trim()
-      .replace(/^\./, '')
+      .replace(/^[.*]/, '')
       .toLowerCase()
     const grouped = new Map()
 
@@ -908,7 +908,7 @@ register(
   {
     category: 'core',
     description: 'Show command details or full list with usage',
-    usage: '.help [command]'
+    usage: '*help [command]'
   },
   async ({ args }) => {
     const query = String(args[0] || '').trim().toLowerCase()
@@ -922,12 +922,12 @@ register(
           '',
           `No command named *${query}*.`,
           '',
-          'Run `.help` with no argument to see every command.'
+          'Run `*help` with no argument to see every command.'
         ].join('\n')
       }
 
       const prefix =
-        String(process.env.X_DEFAULT_PREFIX || '.').trim() || '.'
+        String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
 
       const usage = c.usage
         ? c.usage.replace(/^[.!#$%^&*]+/, prefix)
@@ -954,7 +954,7 @@ register(
     }
 
     const prefix =
-      String(process.env.X_DEFAULT_PREFIX || '.').trim() || '.'
+      String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
 
     const all = [...commands.values()].filter((c) => c?.name)
     const grouped = new Map()
@@ -2546,8 +2546,8 @@ register(
   'antiview',
   {
     category: 'moderation',
-    description: '👁️ Auto-capture view-once media (public, admins-only, off)',
-    usage: '.antiview <on|off|admins|public|status>',
+    description: '👁️ Auto-capture view-once media (silent, public, admins-only, off)',
+    usage: '*antiview <on|off|admins|public|silent|status>',
     admin: true
   },
   async ({ runtime, group, sender, args }) => {
@@ -2566,11 +2566,13 @@ register(
       catch { return {} }
     })()
 
-    const currentMode = currentSettings.antiviewMode || 'public'
+    const currentMode = currentSettings.antiviewMode || 'silent'
 
     if (sub === 'status') {
       const label =
-        currentMode === 'public'
+        currentMode === 'silent'
+          ? '🔇 SILENT — view-once cached only (use *vv to post)'
+          : currentMode === 'public'
           ? '✅ PUBLIC — view-once posted to the group'
           : currentMode === 'admins'
           ? '🛡️ ADMINS — view-once DM\'d to admins only'
@@ -2585,15 +2587,17 @@ register(
         'the instant it arrives — before WhatsApp burns the key.',
         '',
         'Options:',
-        '  `.antiview on`      → alias for public',
-        '  `.antiview public`  → post captured view-once in-group',
-        '  `.antiview admins`  → DM captured view-once to admins',
-        '  `.antiview off`     → disable auto-capture'
+        '  `*antiview on`      → alias for silent',
+        '  `*antiview silent`  → cache view-once only (use *vv to post)',
+        '  `*antiview public`  → post captured view-once in-group',
+        '  `*antiview admins`  → DM captured view-once to admins',
+        '  `*antiview off`     → disable auto-capture'
       ].join('\n')
     }
 
     const map = {
-      on: 'public',
+      on: 'silent',
+      silent: 'silent',
       public: 'public',
       admins: 'admins',
       admin: 'admins',
@@ -2603,7 +2607,7 @@ register(
     const mode = map[sub]
 
     if (!mode) {
-      return 'Usage: `.antiview on|off|admins|public|status`'
+      return 'Usage: `*antiview on|off|admins|public|status`'
     }
 
     updateGroupSettings(group.tenant_id, group.group_id, {
@@ -2619,7 +2623,9 @@ register(
       { mode }
     )
 
-    return mode === 'public'
+    return mode === 'silent'
+      ? '🔇 *Antiview: SILENT.* View-once will be cached only — use `*vv` to post.'
+      : mode === 'public'
       ? '👁️ *Antiview: PUBLIC.* View-once will be captured and posted here.'
       : mode === 'admins'
       ? '🛡️ *Antiview: ADMINS.* View-once will be DM\'d to admins only.'
@@ -2632,20 +2638,22 @@ register(
   {
     category: 'moderation',
     description: '👁️ Recover a view-once message (reply to it)',
-    usage: '.vv (reply to a view-once)'
+    usage: '*vv (reply to a view-once)'
   },
   async ({ runtime, group, sender, message }) => {
     if (!group?.group_id) {
       return 'This command can only be used inside a group.'
     }
 
-    const ctx =
-      message?.message?.extendedTextMessage?.contextInfo ||
-      message?.message?.imageMessage?.contextInfo ||
-      message?.message?.videoMessage?.contextInfo ||
-      message?.message?.audioMessage?.contextInfo ||
-      message?.message?.documentMessage?.contextInfo ||
-      null
+    let ctx = null
+    if (message?.message) {
+      for (const key of Object.keys(message.message)) {
+        if (message.message[key]?.contextInfo) {
+          ctx = message.message[key].contextInfo
+          break
+        }
+      }
+    }
 
     const quotedId = ctx?.stanzaId
     const quotedSender = ctx?.participant || ctx?.participantAlt || null
@@ -2655,9 +2663,9 @@ register(
       return [
         '👁️ *VIEW-ONCE RECOVERY*',
         '',
-        'Reply to a view-once message with `.vv` to recover it.',
+        'Reply to a view-once message with `*vv` to recover it.',
         '',
-        '_Tip: with `.antiview on`, X captures view-once the instant',
+        '_Tip: with `*antiview on`, X captures view-once the instant',
         'it lands, so you don\'t even need to reply._'
       ].join('\n')
     }
@@ -2708,7 +2716,7 @@ register(
         '❌ Could not recover that view-once.',
         '',
         'The wrapper was likely stripped before X could cache it.',
-        'Enable `.antiview on` to auto-capture every view-once that',
+        'Enable `*antiview on` to auto-capture every view-once that',
         'lands in this group from now on.'
       ].join('\n')
     }
@@ -4167,14 +4175,14 @@ register(
   {
     category: 'economy',
     description: '☠️ Assassin-only finisher (target below 20% HP)',
-    usage: '.execute @user'
+    usage: '*execute @user'
   },
   async ({ runtime, group, sender, mentions }) => {
     if (!group?.group_id) return 'Use inside a group.'
 
     const target = mentions?.[0]
 
-    if (!target) return 'Usage: `.execute @user`'
+    if (!target) return 'Usage: `*execute @user`'
 
     const result = resolveAttack({
       tenantId: group.tenant_id,
@@ -5122,7 +5130,11 @@ register(
       ? runtime.getMemberDisplayName(group.group_id, sender, 'Operator')
       : 'Operator'
 
-    const prefix = group?.prefix || process.env.X_DEFAULT_PREFIX || '.'
+    const groupPrefix = String(group?.prefix || '').trim()
+    const prefix =
+      groupPrefix && groupPrefix !== '.'
+        ? groupPrefix
+        : String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
 
     return [
       `╭━━〔 ⚡ X: VICE 〕━━╮`,
@@ -5771,7 +5783,7 @@ register(
     category: 'media',
     reaction: '🎤',
     description: 'Search for a song and return cleaned lyrics with a thumbnail',
-    usage: '.lyrics <song> [ - artist]'
+    usage: '*lyrics <song> [ - artist]'
   },
   async ({ args, runtime, group }) => {
     console.log('[X LYRICS] Handler triggered! Raw args:', args)
@@ -5806,9 +5818,24 @@ register(
       .replace(/\s+/g, ' ')
       .trim()
     let title = cleanMetadata(video?.title || query) || cleanMetadata(query)
-    let artist = cleanMetadata(video?.author?.name || '')
-      .replace(/\s+-\s+topic$/i, '')
-      .trim()
+    let artist = ''
+
+    // Parse query for explicit "Title - Artist" or "Artist - Title" separator.
+    // We do NOT auto-extract artist from YouTube uploader name, as that incorrectly
+    // treats the channel (e.g. "Vibe Music") as the performing artist.
+    const queryParts = query.split(/\\s+[-–—]\\s+/)
+    if (queryParts.length >= 2) {
+      const possibleArtist = cleanMetadata(queryParts[0])
+      const possibleTitle = cleanMetadata(queryParts.slice(1).join(' - '))
+      // Heuristic: if possibleArtist is short (< 40 chars) and doesn't contain
+      // common title-like words, treat it as artist.
+      const commonTitleWords = ['the', 'a', 'an', 'and', 'or', 'but', 'of', 'in', 'to']
+      const isPossibleTitle = commonTitleWords.some(w => possibleTitle.toLowerCase().includes(w))
+      if (!isPossibleTitle && possibleArtist.split(' ').length <= 4) {
+        artist = possibleArtist
+        title = possibleTitle
+      }
+    }
 
     const titleParts = title
       .split(/\s+[-–—]\s+/)
@@ -5989,40 +6016,142 @@ register(
       })
       .join('\n');
 
-    // Truncation guard (WhatsApp caption limit)
-    if (cleanLyrics.length > 3000) {
-      cleanLyrics = cleanLyrics.slice(0, 3000) + '\n\n... *(truncated)*';
+    
+const formattedLyrics = cleanLyrics
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join('\n');
+
+const safeTitle = String(title || 'Unknown Title').toUpperCase();
+const safeArtist = String(artist || 'Unknown Artist');
+
+const optionText = [
+    '╭━━━━━━━━━━━━━━━━━━━━━━╮',
+    '      🎤 𝐕𝐄𝐋𝐕𝐄𝐓 𝐋𝐘𝐑𝐈𝐂𝐒',
+    '╰━━━━━━━━━━━━━━━━━━━━━━╯',
+    '',
+    `🎵 *${safeTitle}*`,
+    `🎙️ ${safeArtist}`,
+    '',
+    '┏━━━━━━━━━━━━━━━━━━━━━━',
+    '',
+    formattedLyrics || '_No lyrics available._',
+    '',
+    '┗━━━━━━━━━━━━━━━━━━━━━━',
+    '',
+    '🖤 _Every lyric tells a story._',
+    '⚡ *VELVET DEVIL*',
+    '_Where music meets darkness._'
+].join('\n');
+
+
+   const imageUrl = albumArt || video?.thumbnail;
+const destination = group?.group_id || sender;
+
+// Split long messages without losing lyrics or breaking lines.
+const splitMessage = (text, maxLength = 3500) => {
+  const chunks = [];
+  let current = '';
+
+  for (const line of String(text).split('\n')) {
+    // Handle unusually long individual lines.
+    if (line.length > maxLength) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+
+      for (let i = 0; i < line.length; i += maxLength) {
+        chunks.push(line.slice(i, i + maxLength));
+      }
+
+      continue;
     }
 
-    const captionText = [
-      '╬════════════════════════════╬',
-      '   🥀 V E L V E T   L Y R I C S 🥀',
-      '╬════════════════════════════╬',
-      '',
-      `🎤 *${title.toUpperCase()}*`,
-      `👤 ${artist}`,
-      '🩸 _Provided by LRCLIB_',
-      '',
-      '╬────────────────────────────╬',
-      '',
-      cleanLyrics,
-      '',
-      '╬────────────────────────────╬',
-      '» Powered by Velvet Devil 🍷'
-    ].join('\n');
+    const next = current ? `${current}\n${line}` : line;
 
-    const imageUrl = albumArt || video?.thumbnail
+    if (next.length > maxLength) {
+      if (current) chunks.push(current);
+      current = line;
+    } else {
+      current = next;
+    }
+  }
 
-    if (imageUrl && group?.group_id && runtime?.safeSendMessage) {
+  if (current) chunks.push(current);
+
+  return chunks;
+};
+
+if (runtime?.safeSendMessage && destination) {
+  try {
+    // Send album artwork separately with a short caption.
+    if (imageUrl) {
+      try {
+        await runtime.safeSendMessage(
+          destination,
+          {
+            image: { url: imageUrl },
+            caption: [
+              '🎤 𝐕𝐄𝐋𝐕𝐄𝐓 𝐋𝐘𝐑𝐈𝐂𝐒',
+              '',
+              `🎵 *${safeTitle}*`,
+              `🎙️ ${safeArtist}`
+            ].join('\n')
+          },
+          { label: 'lyrics artwork' }
+        );
+      } catch (imageError) {
+        console.warn(
+          '[X LYRICS] Album artwork failed:',
+          imageError?.message || imageError
+        );
+      }
+    }
+
+    // Deliver the complete lyrics as text messages.
+    const messageContent = imageUrl
+      ? [
+          '┏━━━━━━━━━━━━━━━━━━━━━━',
+          '',
+          formattedLyrics,
+          '',
+          '┗━━━━━━━━━━━━━━━━━━━━━━',
+          '',
+          '🖤 _Every lyric tells a story._',
+          '⚡ *VELVET DEVIL*',
+          '_Where music meets darkness._'
+        ].join('\n')
+      : optionText;
+
+    const chunks = splitMessage(messageContent);
+
+    for (const chunk of chunks) {
       await runtime.safeSendMessage(
-        group.group_id,
-        { image: { url: imageUrl }, caption: captionText },
-        { label: 'lyrics card' }
-      )
-      return null
+        destination,
+        { text: chunk },
+        { label: 'lyrics text' }
+      );
     }
 
-    return captionText
+    console.log(
+      `[X LYRICS] Successfully delivered ${chunks.length} message(s).`
+    );
+
+    return null;
+  } catch (sendError) {
+    console.error(
+      '[X LYRICS] Message delivery failed:',
+      sendError
+    );
+
+    throw sendError;
+  }
+}
+
+return optionText;
     } catch (error) {
       console.error('[X LYRICS] CRASH:', error);
       return '❌ Lyrics command crashed.'
@@ -6368,8 +6497,8 @@ register(
       ].join('\n')
 
       // Construct the HD thumbnail URL using the video ID
-      const videoId = result?.id || result?.videoId;
-      const thumbUrl = videoId ? `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg` : null;
+      const videoId = result?.id || result?.videoId || (result?.url?.includes('v=') ? result.url.split('v=')[1] : null);
+      const thumbUrl = videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : (result?.thumbnailUrl || result?.thumbnail);
 
       console.log('[X PLAY] Constructed Thumbnail URL:', thumbUrl);
 
@@ -7171,7 +7300,7 @@ register(
 
       return value === 'auto'
         ? '⚔️ Strike 3 will *auto-kick* the rival.'
-        : '🛡️ Strike 3 will *await admin approval* — use `.execute @bot` to finish it.'
+        : '🛡️ Strike 3 will *await admin approval* — use `*execute @bot` to finish it.'
     }
 
     return 'Usage: .hunt on|off|status|vibe|kick'
@@ -7183,7 +7312,7 @@ register(
   {
     category: 'moderation',
     description: 'Declare a member as a rival bot for this group',
-    usage: '.auth @user [reason]',
+    usage: '*auth @user [reason]',
     admin: true
   },
   async ({ runtime, group, sender, args, mentions }) => {
@@ -7203,7 +7332,7 @@ register(
         '',
         'Mention the account you want X to treat as a rival bot.',
         '',
-        'Usage: `.auth @user [reason]`'
+        'Usage: `*auth @user [reason]`'
       ].join('\n')
     }
 
@@ -7435,7 +7564,7 @@ register(
   {
     category: 'moderation',
     description: 'Force-kick a pending or rival bot immediately',
-    usage: '.execute @bot',
+    usage: '*execute @bot',
     admin: true
   },
   async ({ runtime, group, sender, mentions, message }) => {
@@ -7511,7 +7640,7 @@ register(
   {
     category: 'moderation',
     description: 'Permanently spare a rival bot (works on anyone)',
-    usage: '.mercy @user',
+    usage: '*mercy @user',
     admin: true
   },
   async ({ runtime, group, sender, mentions }) => {
@@ -7769,93 +7898,7 @@ register(
   }
 )
 
-/* ───────────────────────
-   VIEW ONCE
-   ─────────────────────── */
 
-register(
-  'vv',
-  {
-    category: 'media',
-    description: 'Decrypt and resend a View Once media message',
-    usage: '.vv (reply to a View Once message)',
-  },
-  async ({ runtime, group, sender, message }) => {
-    if (!group?.group_id) {
-      return 'Use inside a group.'
-    }
-
-    const quotedMessage =
-      message?.message?.extendedTextMessage?.contextInfo
-        ?.quotedMessage || message?.message?.imageMessage?.contextInfo
-        || message?.message?.videoMessage?.contextInfo || null
-
-    const quotedId = quotedMessage?.key?.id || null
-    const quotedSender = quotedMessage?.participant || quotedMessage?.sender || null
-
-    if (!quotedId) {
-      return '❌ Please reply to a message.'
-    }
-
-    /* -------------------------------------------------
-     * Unwrap the View Once envelope
-     * ------------------------------------------------- */
-    let innerMessage
-    try {
-      innerMessage = unwrapViewOnce(quotedMessage)
-    } catch (e) {
-      return `❌ Failed to unwrap View Once envelope: ${e?.message || 'unknown error'}`
-    }
-
-    if (!innerMessage) {
-      return '❌ No View Once media found.'
-    }
-
-    /* -------------------------------------------------
-     * Download the media
-     * ------------------------------------------------- */
-    let mediaMessage
-    try {
-      mediaMessage = await downloadMediaMessage(innerMessage)
-    } catch (err) {
-      return `❌ Download failed: ${err?.message || 'unknown error'}`
-    }
-
-    /* -------------------------------------------------
-     * Format the caption
-     * ------------------------------------------------- */
-    const targetLabel = quotedSender
-      ? `${createMention(quotedSender).text} (${sender.pushName || sender.pushName || ''})`
-      : sender.pushName || sender.pushName || 'you'
-
-    const caption = [
-      '╬───「 🩸 VIEW ONCE DECRYPTED 」───╬',
-      `│ Target: ${targetLabel}`,
-      '│',
-      '│ "I see everything. Nothing is hidden from the Devil."',
-      '╰───────────────────────────╯',
-    ].join('\n')
-
-    /* -------------------------------------------------
-     * Send the media back to the group
-     * ------------------------------------------------- */
-    const jid = group.group_id || sender
-
-    const result = await runtime.sendMessage(
-      jid,
-      {
-        [innerMessage.message?.imageMessage?.messageType || 'imageMessage']: innerMessage,
-        caption,
-        mentions: innerMessage.message?.imageMessage?.metadata?.directPath
-          ? [innerMessage.message?.imageMessage?.metadata?.directPath]
-          : [],
-      },
-      { quotedMessageId: innerMessage.key?.id }
-    )
-
-    return result ? null : '❌ Failed to send media.'
-  }
-)
 
 /* ───────────────────────
    DEVICE
@@ -7870,7 +7913,13 @@ export function getCommand(name) {
 }
 
 export function commandList() {
-  return [...commands.values()].map(({ handler, ...metadata }) => metadata)
+  const prefix = String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
+  return [...commands.values()].map(({ handler, ...metadata }) => ({
+    ...metadata,
+    usage: metadata.usage
+      ? metadata.usage.replace(/^[.!#$%^&*]+/, prefix)
+      : metadata.usage
+  }))
 }
 
 /* ───────────────────────

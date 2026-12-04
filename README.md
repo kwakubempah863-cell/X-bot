@@ -40,23 +40,23 @@ Features and permissions are implemented in the runtime, so the exact available 
 
 ## Commands
 
-Commands use `.` by default. Change the prefix with `X_DEFAULT_PREFIX`. Start with `.menu` to see the registered catalog, or `.help <command>` for usage and permission details. Admin-only commands are restricted to WhatsApp group admins; owner-only commands require a configured trusted owner identity.
+Commands use `*` by default. Change the prefix with `X_DEFAULT_PREFIX`. Start with `*menu` to see the registered catalog, or `*help <command>` for usage and permission details. Admin-only commands are restricted to WhatsApp group admins; owner-only commands require a configured trusted owner identity.
 
 | Category | Examples | Purpose |
 | --- | --- | --- |
-| Core | `.menu`, `.help`, `.ping`, `.status`, `.owner` | Discover commands and check bot status. |
-| Group | `.groupinfo`, `.members`, `.admins`, `.rules`, `.setrules`, `.welcome`, `.goodbye` | Inspect and configure a group. |
-| Moderation | `.warn`, `.warnings`, `.kick`, `.promote`, `.antilink`, `.antispam`, `.antidelete`, `.antiview` | Moderate a group; privileged actions require the appropriate role. |
-| Profile | `.profile`, `.rank`, `.leaderboard`, `.profilecard` | View group-specific activity and progression. |
-| Economy and VICE | `.balance`, `.daily`, `.work`, `.pay`, `.bank`, `.career`, `.grind`, `.crew`, `.war`, `.mission` | Use the economy and role-playing systems. |
-| Games | `.games`, `.coinflip`, `.dice`, `.rps`, `.tictactoe`, `.connect4`, `.quiz`, `.wordle`, `.hangman` | Play in the group and record results. |
-| Anime and manga | `.anime`, `.animequote`, `.manga` | Search anime/manga and retrieve related content. |
-| Media | `.play`, `.lyrics`, `.movie`, `.gif`, `.animal` | Find or share supported media. |
-| AI and utilities | `.ai`, `.ask`, `.imagine`, `.say`, `.face`, `.avatar`, `.qr` | AI, creative, and utility commands. |
-| Actions | `.actions`, `.gifs`, `.shadow` and action names | Discover and use animated actions. |
-| Owner | `.setpublic`, `.setprivate`, `.warmode`, `.cmdimg`, `.ban`, `.unban`, `.banlist` | Manage bot-wide behavior and assets. |
+| Core | `*menu`, `*help`, `*ping`, `*status`, `*owner` | Discover commands and check bot status. |
+| Group | `*groupinfo`, `*members`, `*admins`, `*rules`, `*setrules`, `*welcome`, `*goodbye` | Inspect and configure a group. |
+| Moderation | `*warn`, `*warnings`, `*kick`, `*promote`, `*antilink`, `*antispam`, `*antidelete`, `*antiview` | Moderate a group; privileged actions require the appropriate role. |
+| Profile | `*profile`, `*rank`, `*leaderboard`, `*profilecard` | View group-specific activity and progression. |
+| Economy and VICE | `*balance`, `*daily`, `*work`, `*pay`, `*bank`, `*career`, `*grind`, `*crew`, `*war`, `*mission` | Use the economy and role-playing systems. |
+| Games | `*games`, `*coinflip`, `*dice`, `*rps`, `*tictactoe`, `*connect4`, `*quiz`, `*wordle`, `*hangman` | Play in the group and record results. |
+| Anime and manga | `*anime`, `*animequote`, `*manga` | Search anime/manga and retrieve related content. |
+| Media | `*play`, `*lyrics`, `*movie`, `*gif`, `*animal` | Find or share supported media. |
+| AI and utilities | `*ai`, `*ask`, `*imagine`, `*say`, `*face`, `*avatar`, `*qr` | AI, creative, and utility commands. |
+| Actions | `*actions`, `*gifs`, `*shadow` and action names | Discover and use animated actions. |
+| Owner | `*setpublic`, `*setprivate`, `*warmode`, `*cmdimg`, `*ban`, `*unban`, `*banlist` | Manage bot-wide behavior and assets. |
 
-This table highlights common commands, not every registered command. Use `.menu` or `GET /api/commands` for the live, complete registry, including each command's description, usage, category, and permission flags.
+This table highlights common commands, not every registered command. Use `*menu` or `GET /api/commands` for the live, complete registry, including each command's description, usage, category, and permission flags.
 
 ## Architecture
 
@@ -128,7 +128,7 @@ Set configuration in the root `.env` file or the process environment. Keep real 
 | --- | --- |
 | `PORT` | HTTP API port; defaults to `8787`. |
 | `X_DATA_DIR` | Persistent runtime data directory; defaults to `./data`. |
-| `X_DEFAULT_PREFIX` | WhatsApp command prefix; defaults to `.`. |
+| `X_DEFAULT_PREFIX` | WhatsApp command prefix; defaults to `*`. |
 | `X_OWNER_JID`, `X_OWNER_LID`, `X_OWNER_USERNAME`, `X_OWNER_NUMBER` | Trusted owner identity values. Configure at least one before using owner-only commands. Use the account's international number without `+` or spaces when setting `X_OWNER_NUMBER`. |
 | `X_API_KEY` | Optional API key for protected API requests. |
 | `X_CORS_ORIGIN` | Comma-separated allowed origins for a deployed Control Center/API. Cross-origin access is disabled unless this is configured. |
@@ -198,4 +198,4 @@ Templates and their enabled/disabled states are stored per group. When available
 | `public/velvet-devil.png` | Velvet Devil app icon and favicon, derived from the supplied crest image. |
 | `public/velvet-devil-menu.png` | Supplied Velvet Devil Infernal Crest artwork and Control Centre menu preview. |
 
-For WhatsApp `.menu` image delivery, add the image through the Control Center's menu assets or register an HTTPS image in the runtime menu asset pool.
+For WhatsApp `*menu` image delivery, add the image through the Control Center's menu assets or register an HTTPS image in the runtime menu asset pool.

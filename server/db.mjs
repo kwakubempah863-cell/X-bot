@@ -1112,7 +1112,7 @@ export function upsertGroup(tenantId, group) {
     memberCount: group.memberCount ?? 0,
     adminsCount: group.adminsCount ?? 0,
     rules: group.rules ?? null,
-    prefix: group.prefix ?? '.',
+    prefix: group.prefix ?? '*',
     theme: group.theme ?? 'X Dark',
     antiLink: group.antiLink ? 1 : 0,
     antiSpam: group.antiSpam ? 1 : 0,

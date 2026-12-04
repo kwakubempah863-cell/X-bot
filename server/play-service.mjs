@@ -1,6 +1,8 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import yts from 'yt-search';
 import ffmpeg from 'fluent-ffmpeg';
 import sanitize from 'sanitize-filename';
@@ -29,6 +31,12 @@ const TMP_ROOT =
 const YTDLP_BIN =
   process.env.X_PLAY_YTDLP_BIN ||
   (process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+
+/* ---- Project root (anchor for cookies.txt) ---- */
+const PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
 
 /* ---- BYPASS: geo spoof country ---- */
 const GEO_COUNTRY =
@@ -214,7 +222,7 @@ async function downloadThumbnail(url, outputPath) {
   const buf = await res.arrayBuffer();
   const buffer = Buffer.from(buf);
   const image = sharp(buffer);
-  await image.resize(320, 320, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toFile(outputPath);
+  await image.jpeg({ quality: 95 }).toFile(outputPath);
 }
 
 /* -------------------------------------------------------
@@ -305,6 +313,8 @@ function runProcess(
  * BYPASS: build yt-dlp args with all the tricks
  * ----------------------------------------------------- */
 async function buildBypassArgs(extra = []) {
+  const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
+
   const args = [
     '--no-warnings',
     '--no-playlist',
@@ -317,15 +327,19 @@ async function buildBypassArgs(extra = []) {
     '--file-access-retries', '10',
     '--extractor-retries', '5',
     '--socket-timeout', '30',
-    '--force-ipv4',
 
     /* Geo bypass */
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
     /* Bypass age gate and consent */
-    '--extractor-args', 'youtube:player_client=ios,android_vr',
+    '--extractor-args', 'youtube:player_client=android',
   ];
+
+  /* Use exported YouTube cookies to bypass age restrictions */
+  if (existsSync(cookiesPath)) {
+    args.push('--cookies', cookiesPath);
+  }
 
   return args.concat(extra);
 }
@@ -462,11 +476,11 @@ function convertToMp3(input, output, durationSec, thumbnailPath = null) {
     }
 
     command
-      .audioCodec('libmp3lame')
-      
-      
-      
-      .format('mp3')
+      .audioCodec('libopus')
+      .audioBitrate('48k')
+      .audioFrequency(48000)
+      .audioChannels(1)
+      .format('ogg')
       .on('error', reject)
       .on('end', resolve);
 
@@ -476,7 +490,8 @@ function convertToMp3(input, output, durationSec, thumbnailPath = null) {
         .outputOptions(
           '-map', '0:a:0',
           '-map', '1:v:0',
-          '-c:v', 'copy',
+          '-c:v', 'mjpeg',
+          '-c:a', 'copy',
           '-id3v2_version', '3',
           '-disposition:v:0', 'attached_pic',
           '-metadata:s:v:0', 'title=Album cover',
@@ -524,7 +539,7 @@ export async function downloadVideo(url) {
 
   const args = await buildBypassArgs([
     '-f',
-    'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[ext=mp4]/best',
+    'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
     '--merge-output-format',
     'mp4',
     '-o',
@@ -572,28 +587,7 @@ export async function playResolve(query) {
     if (!(await ytdlpAvailable())) throw new Error('YTDLP_MISSING');
     if (!(await ffmpegAvailable())) throw new Error('FFMPEG_MISSING');
 
-    let video;
-    try {
-      video = await playSearch(query);
-    } catch (error) {
-      if (error?.message === 'NO_RESULTS') {
-        // Fallback: retry without artist name if the query contains " - "
-        const fallbackQuery = query.includes(' - ')
-          ? query.split(' - ')[0].trim()
-          : query;
-        if (fallbackQuery !== query) {
-          try {
-            video = await playSearch(fallbackQuery);
-          } catch {
-            throw new Error('NO_RESULTS');
-          }
-        } else {
-          throw new Error('NO_RESULTS');
-        }
-      } else {
-        throw error;
-      }
-    }
+    const video = await playSearch(query);
     const duration = Number(video?.seconds || 0);
 
     if (!duration || duration <= 0) throw new Error('AUDIO_UNAVAILABLE');
@@ -644,8 +638,7 @@ export async function playResolve(query) {
           }
 
           thumbnailBuffer = await sharp(imageBuffer)
-            .resize(320, 320, { fit: 'inside', withoutEnlargement: true })
-            .jpeg({ quality: 80 })
+            .jpeg({ quality: 95 })
             .toBuffer();
           await fsp.writeFile(thumbnailPath, thumbnailBuffer, { mode: 0o600 });
           break;
@@ -656,45 +649,8 @@ export async function playResolve(query) {
 
       await downloadAudio(video.url, mp3Path);
 
-      let stat;
-      let usedFallbackConversion = false;
-      let finalMp3Path = mp3Path;
-      try {
-        stat = await verifyOutput(mp3Path);
-      } catch (error) {
-        usedFallbackConversion = true;
-        console.warn('[X PLAY] direct MP3 unavailable, trying raw + FFmpeg:', error?.message);
-
-        const rawArgs = buildBypassArgs([
-          '-f', 'ba/b',
-          '-o', rawPath,
-          '--',
-          video.url,
-        ]);
-
-        await runProcess(YTDLP_BIN, rawArgs, {
-          timeoutMs: Math.max(TIMEOUT_MS, 120000),
-        });
-
-        await convertToMp3(
-          rawPath,
-          mp3Path,
-          actualDuration,
-          thumbnailBuffer ? thumbnailPath : null,
-        );
-        stat = await verifyOutput(mp3Path);
-      }
-
-      if (thumbnailBuffer && !usedFallbackConversion) {
-        try {
-          await convertToMp3(mp3Path, coveredMp3Path, actualDuration, thumbnailPath);
-          stat = await verifyOutput(coveredMp3Path);
-          finalMp3Path = coveredMp3Path;
-        } catch (error) {
-          await fsp.unlink(coveredMp3Path).catch(() => {});
-          console.warn('[X PLAY] failed to embed thumbnail:', error?.message || error);
-        }
-      }
+      const stat = await verifyOutput(mp3Path);
+      const finalMp3Path = mp3Path;
 
       if (stat.size > maxBytes) throw new Error('FILE_TOO_LARGE');
 
@@ -703,11 +659,9 @@ export async function playResolve(query) {
         throw new Error('EMPTY_OUTPUT');
       }
 
-      const videoId = video.videoId || (video.url?.match(/[?&]v=([^&]+)/)?.[1]) || null;
-
       return {
         buffer,
-        id: videoId,
+        id: video?.videoId || (video?.url?.match(/[?&]v=([^&]+)/)?.[1]) || null,
         title: metadata?.title || video.title || 'Unknown',
         artist:
           metadata?.artist ||

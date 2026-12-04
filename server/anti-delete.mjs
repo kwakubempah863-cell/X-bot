@@ -15,7 +15,8 @@
 //     from that point forward.
 
 import {
-  downloadContentFromMessage
+  downloadContentFromMessage,
+  downloadMediaMessage
 } from '@whiskeysockets/baileys'
 
 import db from './db.mjs'
@@ -531,8 +532,21 @@ export function unwrapViewOnce(message) {
   return null
 }
 
-export async function downloadViewOnce(node, type) {
-  const stream = await downloadContentFromMessage(node, type)
+export async function downloadViewOnce(node, type, sock) {
+  let stream
+  try {
+    stream = await downloadMediaMessage(
+      { message: node },
+      'stream',
+      {},
+      {
+        reuploadRequest: sock?.updateMediaMessage,
+        logger: sock?.logger
+      }
+    )
+  } catch {
+    stream = await downloadContentFromMessage(node, type)
+  }
   const chunks = []
   for await (const chunk of stream) chunks.push(chunk)
   return Buffer.concat(chunks)

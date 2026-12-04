@@ -432,8 +432,8 @@ function renderStrikeThreeManual({
       '> status: cornered',
       '> awaiting operator command',
       '',
-      '`.execute @bot` — terminate.',
-      '`.mercy @bot` — spare.',
+      '`*execute @bot` — terminate.',
+      '`*mercy @bot` — spare.',
       '',
       'The operator decides.'
     ].join('\n')
@@ -446,8 +446,8 @@ function renderStrikeThreeManual({
     '',
     'One word from a keeper of this court ends it.',
     '',
-    `\`.execute @${rivalName}\` — finish it.`,
-    `\`.mercy @${rivalName}\` — spare it.`,
+    `\`*execute @${rivalName}\` — finish it.`,
+    `\`*mercy @${rivalName}\` — spare it.`,
     '',
     'The choice is yours.'
   ].join('\n')
@@ -604,8 +604,11 @@ export async function huntIfRival({
     return { handled: false }
   }
 
+  const groupPrefix = String(group.prefix || '').trim()
   const selfPrefix =
-    String(group.prefix || process.env.X_DEFAULT_PREFIX || '.')
+    groupPrefix && groupPrefix !== '.'
+      ? groupPrefix
+      : String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
 
   /* ---------------------------------------------
    * Sender role resolution.
@@ -1003,8 +1006,8 @@ export async function huntIfRival({
               '',
               'One more and X will remove it.',
               '',
-              'To spare it: `.mercy @bot`',
-              'To end it now: `.execute @bot`'
+              'To spare it: `*mercy @bot`',
+              'To end it now: `*execute @bot`'
             ].join('\n')
           },
           { label: 'hunter admin DM' }
