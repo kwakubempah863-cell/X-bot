@@ -746,33 +746,19 @@ export class WhatsAppRuntime {
       })
 
       sock.ev.on('messages.upsert', async (m) => {
-          if (!m.messages || !m.messages.length) return;
         try {
-          for (const msg of m.messages) {
-    // 1. Skip status broadcasts
-    if (msg.key?.remoteJid === 'status@broadcast') continue;
+          const messages = Array.isArray(m?.messages) ? m.messages : []
+          if (messages.length === 0) return
 
-    // 2. Skip empty stubs (failed decryptions)
-    if (!msg.message || Object.keys(msg.message).length === 0) continue;
+          for (const message of messages) {
+            // Skip status broadcasts.
+            if (message.key?.remoteJid === 'status@broadcast') continue
 
-    // 3. Use msg.type instead of undefined `type`
-    const messageType = msg.type || msg.message?.type || '';
+            // Skip empty stubs (failed decryptions).
+            if (!message.message || Object.keys(message.message).length === 0) continue
+
             try {
               if (!this.isConnected()) break
-
-              /* [DEDUP] — skip duplicate message IDs (Baileys may fire notify + append) */
-              const msgId = message?.key?.id
-              if (msgId) {
-                if (processedMessages.has(msgId)) {
-                  console.log('[X DEDUPE] Skipping duplicate message:', msgId)
-                  continue
-                }
-                processedMessages.add(msgId)
-                if (processedMessages.size > MAX_PROCESSED_MESSAGES) {
-                  const firstItem = processedMessages.values().next().value
-                  processedMessages.delete(firstItem)
-                }
-              }
 
               try {
                 const normalized = normalizeMessageContent(message.message)
@@ -794,7 +780,21 @@ export class WhatsAppRuntime {
                 )
               }
 
-              if (type && type !== 'notify') continue
+              if (m.type && m.type !== 'notify') continue
+              /* [DEDUP] Skip duplicate message IDs (Baileys may fire notify + append). */
+              const msgId = message?.key?.id
+              if (msgId) {
+                if (processedMessages.has(msgId)) {
+                  console.log('[X DEDUPE] Skipping duplicate message:', msgId)
+                  continue
+                }
+                processedMessages.add(msgId)
+                if (processedMessages.size > MAX_PROCESSED_MESSAGES) {
+                  const firstItem = processedMessages.values().next().value
+                  processedMessages.delete(firstItem)
+                }
+              }
+
 
               if (message?.message?.reactionMessage) {
                 await this.handleReaction(message)
@@ -820,7 +820,6 @@ export class WhatsAppRuntime {
           console.error('[X WHATSAPP] messages.upsert handler failed:', error)
         }
       })
-
       sock.ev.on('messages.update', async (updates) => {
         try {
           if (!this.isConnected()) return

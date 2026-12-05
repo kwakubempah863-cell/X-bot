@@ -7986,12 +7986,13 @@ export function commandList() {
 
 const handleSticker = async (ctx, args) => {
   const { runtime, group, message, mentions = [] } = ctx
+  const chatId = message?.key?.remoteJid
   const commandContent = normalizeMessageContent(message?.message) || message?.message || {}
   const attachedMediaKey = ['imageMessage', 'videoMessage'].find(key => commandContent[key])
   const replyContextInfo = message?.message?.extendedTextMessage?.contextInfo || null
   const quotedId = replyContextInfo?.stanzaId
   const cachedQuotedMessage = quotedId
-    ? runtime.getStoredMessage?.(group?.group_id, quotedId)
+    ? runtime.getStoredMessage?.(chatId, quotedId)
     : null
   const cachedQuotedContent =
     normalizeMessageContent(cachedQuotedMessage?.message) ||
@@ -8040,12 +8041,12 @@ const handleSticker = async (ctx, args) => {
     return `❌ ${error?.message || 'Could not convert that media into a sticker.'}`
   }
 
-  const jid = group?.group_id || message?.key?.remoteJid
+  const jid = chatId
   await runtime.sock.sendMessage(jid, { sticker: webpBuffer }, { quoted: message })
 
-  if (message?.key) {
+  if (chatId && message?.key?.id) {
     try {
-      await runtime.sock.sendMessage(group.group_id, { delete: message.key })
+      await runtime.sock.sendMessage(chatId, { delete: message.key })
     } catch (error) {
       console.warn('[X STICKER] could not delete command message:', error)
     }
@@ -8070,7 +8071,8 @@ register(
    ─────────────────────── */
 
 const handleSetStatus = async (ctx, args) => {
-  const { runtime, group, message, sender } = ctx
+  const { runtime, group, message } = ctx
+  const chatId = message?.key?.remoteJid
 
   try {
     // 1. Normalize command content
@@ -8088,12 +8090,14 @@ const handleSetStatus = async (ctx, args) => {
     const replyContextInfo =
       message?.message?.extendedTextMessage?.contextInfo || null
     const quotedId = replyContextInfo?.stanzaId
-    const cachedMsg = quotedId
-      ? runtime.getMessage?.(group?.group_id, quotedId)
-      : null
-    const cachedQuotedMessage = cachedMsg?.message || cachedMsg
+    const cachedQuotedMessage =
+      quotedId && chatId
+        ? runtime.getStoredMessage?.(chatId, quotedId)
+        : null
     const cachedQuotedContent =
-      normalizeMessageContent(cachedQuotedMessage) || cachedQuotedMessage || {}
+      normalizeMessageContent(cachedQuotedMessage?.message) ||
+      cachedQuotedMessage?.message ||
+      {}
     const quotedMediaKey = [
       'imageMessage',
       'videoMessage',
@@ -8103,6 +8107,7 @@ const handleSetStatus = async (ctx, args) => {
     // 4. Determine final media source
     const isQuoted = !!quotedMediaKey
     const mediaKeyFinal = isQuoted ? quotedMediaKey : attachedMediaKey
+    const mediaSourceMessage = isQuoted ? cachedQuotedMessage : message
     const mediaContent = isQuoted ? cachedQuotedContent : commandContent
 
     // 5. Text-only argument
@@ -8125,8 +8130,12 @@ const handleSetStatus = async (ctx, args) => {
     let mediaBuffer
     let mimetype
     if (mediaKeyFinal) {
+      if (!mediaSourceMessage) {
+        throw new Error('The original media message could not be retrieved.')
+      }
+
       mediaBuffer = await downloadMediaMessage(
-        { message: mediaContent },
+        mediaSourceMessage,
         'buffer',
         {}
       )
@@ -8158,9 +8167,9 @@ const handleSetStatus = async (ctx, args) => {
     })
 
     // 11. Auto-delete command message (exact handleSticker snippet)
-    if (message?.key) {
+    if (chatId && message?.key?.id) {
       try {
-        await runtime.sock.sendMessage(group.group_id, { delete: message.key })
+        await runtime.sock.sendMessage(chatId, { delete: message.key })
       } catch (error) {
         console.warn(
           '[X SETSTATUS] could not delete command message:',
