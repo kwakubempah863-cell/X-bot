@@ -500,12 +500,13 @@ async function buildBypassArgs(extra = []) {
     /* Geo bypass */
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
-  ];
 
-  /* NOTE: deliberately no --extractor-args / player_client override here.
-   * Forcing a single client (youtube:player_client=web) causes
-   * "Requested format is not available" on unofficial videos; yt-dlp's
-   * automatic multi-client negotiation is far more reliable. */
+    /* Pin the YouTube player clients. `tv` is tried first (most reliable from
+     * datacenter IPs, no PO token needed); `default` makes yt-dlp fall back to
+     * its own client list when `tv` cannot serve formats, so we keep automatic
+     * fallback instead of hard-failing on a single client. */
+    '--extractor-args', 'youtube:player_client=tv,default',
+  ];
 
   /* Pass cookies to the web clients whenever cookies.txt is available. */
   const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
