@@ -8,6 +8,7 @@ import ffmpeg from 'fluent-ffmpeg';
 import sanitize from 'sanitize-filename';
 import pLimit from 'p-limit';
 import sharp from 'sharp';
+import playdl from 'play-dl';
 
 const MAX_MB =
   Number(process.env.X_PLAY_MAX_MB || 25);
@@ -426,43 +427,28 @@ async function getMetadata(url) {
  * Download with bypass args
  * ----------------------------------------------------- */
 async function downloadAudio(url, outputPath) {
-  const args = await buildBypassArgs([
-    '-f', 'ba/b',
-    '--extract-audio',
-    '--audio-format', 'mp3',
-    '--audio-quality', '128K',
-    '--no-embed-metadata',
-    '--no-embed-thumbnail',
-    '-o', outputPath,
-    '--',
-    url,
-  ]);
-
+  console.log('[X PLAY] Downloading via play-dl:', url);
   try {
-    console.log('[X PLAY] Executing:', YTDLP_BIN, args.join(' '));
-    await runProcess(YTDLP_BIN, args, {
-      timeoutMs: Math.max(TIMEOUT_MS, 120000),
+    // Get the stream from play-dl
+    const stream = await playdl.stream(url, { quality: 2 });
+
+    // We use fluent-ffmpeg to convert the stream to mp3
+    return new Promise((resolve, reject) => {
+      ffmpeg(stream.stream)
+        .inputFormat(stream.type)
+        .audioCodec('libmp3lame')
+        .audioBitrate('128k')
+        .format('mp3')
+        .on('error', (err) => {
+          console.error('[X PLAY] ffmpeg error:', err.message);
+          reject(new Error('AUDIO_UNAVAILABLE'));
+        })
+        .on('end', () => resolve())
+        .save(outputPath);
     });
   } catch (error) {
-    console.error('[X PLAY] Raw yt-dlp failure:', error.stderr || error.message);
-    const stderr = String(error?.stderr || '');
-    const combined = (stderr + ' ' + String(error?.message || '')).toLowerCase();
-
-    if (
-      combined.includes('requested format is not available') ||
-      combined.includes('format is not available') ||
-      combined.includes('sign in') ||
-      combined.includes('confirm you are not a bot') ||
-      combined.includes('age-restricted') ||
-      combined.includes('this video is not available') ||
-      combined.includes('private video')
-    ) {
-      const e = new Error('AUDIO_UNAVAILABLE');
-      e.code = 'AUDIO_UNAVAILABLE';
-      throw e;
-    }
-
-    throw error;
+    console.error('[X PLAY] play-dl error:', error.message);
+    throw new Error('AUDIO_UNAVAILABLE');
   }
 }
 
