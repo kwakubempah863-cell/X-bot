@@ -331,11 +331,10 @@ async function buildBypassArgs(extra = []) {
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
-    /* Age-gate consent. NOTE: no youtube:player_client is forced here. A
-       pinned client (android-only, ios,web, android,ios,web,tv, ...) returns
-       NO formats at all for many music videos in recent yt-dlp
-       ("Requested format is not available"), while the current defaults
-       pick working clients themselves. */
+    /* Use iOS with web fallback for accessible audio formats. */
+    '--extractor-args', 'youtube:player_client=ios,web',
+
+    /* Age-gate consent */
     '--age-limit', '99',
   ];
 
@@ -428,7 +427,7 @@ async function getMetadata(url) {
  * ----------------------------------------------------- */
 async function downloadAudio(url, outputPath) {
   const args = await buildBypassArgs([
-    '-f', 'bestaudio/best',
+    '-f', 'ba/b',
     '--extract-audio',
     '--audio-format', 'mp3',
     '--audio-quality', '128K',

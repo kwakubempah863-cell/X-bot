@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process'
 import { PDFDocument } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
-import speedTest from 'speedtest-net'
 import { getSystemStats } from './utils/stats.mjs'
 
 import {
@@ -1095,30 +1094,20 @@ register(
   'ping',
   {
     category: 'core',
-    description: 'Measure real-world ping, download, and upload speeds'
+    description: 'Measure bot response time (latency)'
   },
-  async () => {
-    try {
-      const data = await speedTest({ maxTime: 5000, acceptLicense: true })
-      const latency = Number(data?.ping?.latency)
-      const download = Number(data?.download?.bandwidth)
-      const upload = Number(data?.upload?.bandwidth)
+  async ({ runtime }) => {
+    const start = Date.now()
+    const status = runtime.getStatus()
+    const latency = Date.now() - start
 
-      if (![latency, download, upload].every(Number.isFinite)) {
-        throw new Error('Speed test returned incomplete results')
-      }
-
-      return [
-        '⚡ *X SPEED TEST*',
-        '',
-        `📡 Ping: ${latency.toFixed(0)}ms`,
-        `⬇️ Down: ${(download / 125000).toFixed(2)} Mbps`,
-        `⬆️ Up: ${(upload / 125000).toFixed(2)} Mbps`
-      ].join('\n')
-    } catch (error) {
-      console.error('[X PING] speed test failed:', error)
-      return `❌ Speed test failed: ${error?.message || String(error)}`
-    }
+    return [
+      '⚡ *VELVET DEVIL LATENCY*',
+      '',
+      `📡 Ping: ${latency}ms`,
+      `🤖 Status: ${status.status}`,
+      `⏱️ Uptime: ${Math.floor(process.uptime())}s`
+    ].join('\n')
   }
 )
 
