@@ -167,14 +167,12 @@ async function playEntry(entry) {
   const outputPath = path.join(TMP_ROOT, `${jobId}.mp4`);
   const coverPath = path.join(TMP_ROOT, `${jobId}_cover.jpg`);
 
-  const args = await buildBypassArgs([
+  await runYtdlp([
     '-f', 'bestvideo*+bestaudio/best',
     '--merge-output-format', 'mp4',
     '-o', outputPath,
     '--', url
-  ]);
-
-  await runProcess(YTDLP_BIN, args, { timeoutMs: Math.max(TIMEOUT_MS, 300000) });
+  ], { timeoutMs: Math.max(TIMEOUT_MS, 300000), label: 'play' });
 
   if (thumbnail) {
     await downloadThumbnail(thumbnail, coverPath);
@@ -482,7 +480,14 @@ function runProcess(
 /* -------------------------------------------------------
  * BYPASS: build yt-dlp args with all the tricks
  * ----------------------------------------------------- */
-async function buildBypassArgs(extra = []) {
+/* Player-client ladder — attempt 1 uses PLAYER_CLIENT, later attempts fall back. */
+const PLAYER_CLIENT = 'tv,default';
+const PLAYER_CLIENT_FALLBACK = 'android_vr,tv';
+
+async function buildBypassArgs(extra = [], {
+  cookies = true,
+  playerClient = PLAYER_CLIENT,
+} = {}) {
   const args = [
     '--no-warnings',
     '--no-playlist',
@@ -505,16 +510,77 @@ async function buildBypassArgs(extra = []) {
      * datacenter IPs, no PO token needed); `default` makes yt-dlp fall back to
      * its own client list when `tv` cannot serve formats, so we keep automatic
      * fallback instead of hard-failing on a single client. */
-    '--extractor-args', 'youtube:player_client=tv,default',
+    '--extractor-args', `youtube:player_client=${playerClient}`,
   ];
 
-  /* Pass cookies to the web clients whenever cookies.txt is available. */
+  /* Pass cookies whenever cookies.txt is available. Stale cookies are the most
+   * common cause of "The page needs to be reloaded", so the fallback attempts
+   * in runYtdlp() deliberately run without them. */
   const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
-  if (existsSync(cookiesPath)) {
+  if (cookies && existsSync(cookiesPath)) {
     args.push('--cookies', cookiesPath);
   }
 
   return args.concat(extra);
+}
+
+/* -------------------------------------------------------
+ * yt-dlp calls with bot-check fallbacks
+ * ----------------------------------------------------- */
+/* YouTube serves its bot page with these messages, usually because the IP is
+ * flagged or because the supplied cookies are expired/invalid. */
+const BOT_CHECK_MARKERS = [
+  'page needs to be reloaded',
+  'sign in to confirm',
+  'confirm you are not a bot',
+];
+
+function isBotCheckError(error) {
+  const text = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
+  return BOT_CHECK_MARKERS.some((marker) => text.includes(marker));
+}
+
+function makeBotCheckError(cause) {
+  const error = new Error('YTDLP_BOT_CHECK');
+  error.code = 'YTDLP_BOT_CHECK';
+  error.stderr = cause?.stderr || '';
+  return error;
+}
+
+/* Runs yt-dlp and, when YouTube bot-checks the request, retries without cookies
+ * and then with a token-free client before giving up. */
+async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}) {
+  const attempts = [
+    { cookies: true, playerClient: PLAYER_CLIENT },
+    { cookies: false, playerClient: PLAYER_CLIENT },
+    { cookies: false, playerClient: PLAYER_CLIENT_FALLBACK },
+  ];
+
+  let lastError = null;
+
+  for (let index = 0; index < attempts.length; index += 1) {
+    const attempt = attempts[index];
+    const args = await buildBypassArgs(extra, attempt);
+    const settings = `cookies=${attempt.cookies} client=${attempt.playerClient}`;
+
+    try {
+      console.log(`[X PLAY] Executing (${label}, ${settings}):`, YTDLP_BIN, args.join(' '));
+      return await runProcess(YTDLP_BIN, args, { timeoutMs });
+    } catch (error) {
+      lastError = error;
+
+      if (!isBotCheckError(error)) throw error;
+      if (index === attempts.length - 1) throw makeBotCheckError(error);
+
+      const next = attempts[index + 1];
+      console.warn(
+        `[X PLAY] ${label}: YouTube bot check (${settings}) — retrying with`,
+        `cookies=${next.cookies} client=${next.playerClient}`,
+      );
+    }
+  }
+
+  throw lastError;
 }
 
 /* -------------------------------------------------------
@@ -562,14 +628,12 @@ export async function playSearch(query) {
  * Metadata extraction with bypass args
  * ----------------------------------------------------- */
 async function getMetadata(url) {
-  const args = await buildBypassArgs([
+  const result = await runYtdlp([
     '--dump-single-json',
     '--skip-download',
     '--',
     url,
-  ]);
-
-  const result = await runProcess(YTDLP_BIN, args, { timeoutMs: TIMEOUT_MS });
+  ], { timeoutMs: TIMEOUT_MS, label: 'metadata' });
 
   let data;
   try {
@@ -588,25 +652,22 @@ async function getMetadata(url) {
  * Download with bypass args
  * ----------------------------------------------------- */
 async function downloadAudio(url, outputPath) {
-  const args = await buildBypassArgs([
-    '-f', 'bestvideo*+bestaudio/best',
-    '--extract-audio',
-    '--audio-format', 'mp3',
-    '--audio-quality', '128K',
-    '--no-embed-metadata',
-    '--no-embed-thumbnail',
-    '-o', outputPath,
-    '--',
-    url,
-  ]);
-
   try {
-    console.log('[X PLAY] Executing:', YTDLP_BIN, args.join(' '));
-    await runProcess(YTDLP_BIN, args, {
-      timeoutMs: Math.max(TIMEOUT_MS, 120000),
-    });
+    await runYtdlp([
+      '-f', 'bestvideo*+bestaudio/best',
+      '--extract-audio',
+      '--audio-format', 'mp3',
+      '--audio-quality', '128K',
+      '--no-embed-metadata',
+      '--no-embed-thumbnail',
+      '-o', outputPath,
+      '--',
+      url,
+    ], { timeoutMs: Math.max(TIMEOUT_MS, 120000), label: 'audio' });
   } catch (error) {
     console.error('[X PLAY] Raw yt-dlp failure:', error.stderr || error.message);
+    /* Every attempt hit the bot check — surface it as a cookie problem. */
+    if (error?.code === 'YTDLP_BOT_CHECK') throw error;
     const stderr = String(error?.stderr || '');
     const combined = (stderr + ' ' + String(error?.message || '')).toLowerCase();
 
@@ -710,7 +771,7 @@ export async function downloadVideo(url) {
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const outputPath = path.join(TMP_ROOT, `${jobId}_video.%(ext)s`);
 
-  const args = await buildBypassArgs([
+  await runYtdlp([
     '-f',
     'bestvideo*+bestaudio/best',
     '--merge-output-format',
@@ -719,12 +780,7 @@ export async function downloadVideo(url) {
     outputPath,
     '--',
     url,
-  ]);
-
-  console.log('[X VIDEO] Executing:', YTDLP_BIN, args.join(' '));
-  await runProcess(YTDLP_BIN, args, {
-    timeoutMs: Math.max(TIMEOUT_MS, 300000),
-  });
+  ], { timeoutMs: Math.max(TIMEOUT_MS, 300000), label: 'video' });
 
   const files = await fsp.readdir(TMP_ROOT);
   const mp4File = files.find((f) => f.startsWith(jobId) && f.endsWith('.mp4'));
