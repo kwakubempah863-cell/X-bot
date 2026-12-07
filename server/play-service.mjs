@@ -331,11 +331,8 @@ async function buildBypassArgs(extra = []) {
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
-    /* Use web clients and skip client configuration downloads. */
-    '--extractor-args', 'youtube:player_client=web,web_safari;player_skip=configs',
-
-    /* Age-gate consent */
-    '--age-limit', '99',
+    /* Use the web client for YouTube extraction. */
+    '--extractor-args', 'youtube:player_client=web',
   ];
 
   /* Pass cookies to the web clients whenever cookies.txt is available. */
