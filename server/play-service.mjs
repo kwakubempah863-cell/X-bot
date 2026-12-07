@@ -28,6 +28,11 @@ const TMP_ROOT =
   process.env.X_PLAY_TMP_DIR ||
   path.join('data', 'tmp', 'play');
 
+/* Persistent song cache — survives restarts, so a repeat play costs no download. */
+const CACHE_ROOT =
+  process.env.X_PLAY_CACHE_DIR ||
+  path.join('data', 'cache', 'play');
+
 const YTDLP_BIN =
   process.env.X_PLAY_YTDLP_BIN ||
   (process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
@@ -45,16 +50,22 @@ const GEO_COUNTRY =
 const limit = pLimit(Math.max(1, CONCURRENCY));
 
 /* -------------------------------------------------------
- * Temporary directory
+ * Temporary + cache directories
  * ----------------------------------------------------- */
 async function ensureTmpDir() {
   await fsp.mkdir(TMP_ROOT, { recursive: true });
 }
 
+async function ensureCacheDir() {
+  await fsp.mkdir(CACHE_ROOT, { recursive: true });
+}
+
 /* ── Play Mode queue system ──────────────────────────────── */
 const playQueue = [];
 let playing = false;
-const stopped = false;
+let stopped = false;
+/* Handle to the ffplay child currently playing, so stop() can really cancel it. */
+let activePlayback = null;
 const queueLimit = pLimit(Math.max(1, CONCURRENCY));
 
 function playLog(...args) {
@@ -86,6 +97,9 @@ export async function playService(mode = 'normal') {
       if (playing) {
         playing = false;
         playQueue.length = 0;
+      }
+      if (activePlayback) {
+        try { activePlayback.kill('SIGTERM'); } catch {}
       }
     },
     start: async () => {
@@ -133,15 +147,28 @@ async function playEntry(entry) {
     return;
   }
 
+  await ensureCacheDir();
+
   const video = await playSearch(url);
   const meta = await getMetadata(video.url);
   const thumbnail = meta?.thumbnail || video.thumbnail;
+  const trackDuration = Number(meta?.duration || duration || video?.seconds || 0);
+  const cachePath = cachePathFor(video);
 
+  /* ---- 1. Cache hit — play the saved track, no download at all ---- */
+  if (existsSync(cachePath)) {
+    playLog(`[CACHE] Hit — playing "${video.title}" from cache`);
+    await playOgg(cachePath, thumbnail, trackDuration, { keep: true });
+    return;
+  }
+
+  /* ---- 2. Cache miss — download, convert, promote into the cache ---- */
   const jobId = `${Date.now()}_play_${sanitize(title || 'audio')}`;
-  const outputPath = path.join(TMP_ROOT, `${jobId}.ogg`);
+  const outputPath = path.join(TMP_ROOT, `${jobId}.mp4`);
+  const coverPath = path.join(TMP_ROOT, `${jobId}_cover.jpg`);
 
   const args = await buildBypassArgs([
-    '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+    '-f', 'bestvideo*+bestaudio/best',
     '--merge-output-format', 'mp4',
     '-o', outputPath,
     '--', url
@@ -150,40 +177,155 @@ async function playEntry(entry) {
   await runProcess(YTDLP_BIN, args, { timeoutMs: Math.max(TIMEOUT_MS, 300000) });
 
   if (thumbnail) {
-    await downloadThumbnail(thumbnail, path.join(TMP_ROOT, `${jobId}_cover.jpg`));
+    await downloadThumbnail(thumbnail, coverPath);
   }
 
   const info = await fsp.stat(outputPath);
   if (info.size === 0) throw new Error('EMPTY_OUTPUT');
 
+  /* convertToMp3 always emits Ogg/Opus (see .format('ogg') inside convertToMp3),
+   * so the temp stage is a .ogg name and the cache entry keeps that extension. */
+  const tempOgg = path.join(TMP_ROOT, `${jobId}_play.ogg`);
+
   await convertToMp3(
     outputPath,
-    outputPath.replace(/\.mp4$/, '.mp3'),
-    duration,
-    thumbnail ? path.join(TMP_ROOT, `${jobId}_cover.jpg`) : null
+    tempOgg,
+    trackDuration,
+    existsSync(coverPath) ? coverPath : null
   );
 
-  const finalOgg = path.join(TMP_ROOT, `${jobId}_play.ogg`);
-  await fsp.rename(outputPath.replace(/\.mp4$/, '.ogg'), finalOgg);
+  /* The merged video and the cover image have been consumed — drop them. */
+  await fsp.unlink(outputPath).catch(() => {});
+  await fsp.unlink(coverPath).catch(() => {});
 
-  await playOgg(finalOgg, thumbnail, duration);
+  /* ---- 3. Promote the finished track into the cache, then play it ---- */
+  let playablePath = tempOgg;
+  try {
+    await fsp.rename(tempOgg, cachePath);
+    playLog(`[CACHE] Saved "${video.title}" to cache`);
+    playablePath = cachePath;
+  } catch (error) {
+    /* A cache write failure must never break playback. */
+    console.warn('[X PLAY] Cache write failed:', error?.message);
+  }
+
+  await playOgg(playablePath, thumbnail, trackDuration, {
+    keep: playablePath === cachePath,
+  });
+}
+
+/* -------------------------------------------------------
+ * Ogg playback (ffplay)
+ * finalOgg is already Ogg/Opus with the cover embedded by
+ * convertToMp3, so ffplay only has to play it back.
+ * ----------------------------------------------------- */
+/* Windows can hold a file handle briefly after a child process exits, so a
+ * single unlink may fail with EBUSY/EPERM — retry a few times, then give up. */
+async function removeTempFile(target, attempts = 5, delayMs = 200) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await fsp.unlink(target);
+      return;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      if (i === attempts - 1) {
+        console.warn('[X PLAY] Could not remove temp file:', target, error?.code);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+function playOgg(oggPath, thumbnailHint = null, durationSec = 0, { keep = false } = {}) {
+  return new Promise((resolve, reject) => {
+    playLog(
+      '🎧 ffplay',
+      path.basename(oggPath),
+      Number(durationSec) > 0 ? `(${Math.round(Number(durationSec))}s)` : '',
+      thumbnailHint ? '(cover embedded)' : '',
+    );
+
+    const cmd = spawn('ffplay', [
+      '-autoexit',
+      '-nodisp',
+      '-loglevel', 'error',
+      '-i', oggPath,
+    ], { windowsHide: true });
+
+    activePlayback = cmd;
+
+    let settled = false;
+
+    /* Safety net: a stalled decoder must never wedge the play queue forever. */
+    const seconds = Number(durationSec);
+    const deadlineMs =
+      (seconds > 0 ? seconds * 1000 : 15 * 60 * 1000) + 60000;
+    const timer = setTimeout(() => {
+      playLog('⌛ Playback timed out — killing ffplay');
+      try { cmd.kill('SIGKILL'); } catch {}
+    }, deadlineMs);
+
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (activePlayback === cmd) activePlayback = null;
+      /* ffplay has released the file — drop it unless it is a cached song. */
+      if (!keep) removeTempFile(oggPath);
+      if (error) reject(error);
+      else resolve();
+    };
+
+    cmd.stdout.on('data', (data) => playLog('[PLAY]', data.toString().slice(0, 200)));
+    cmd.stderr.on('data', (data) => console.error('[PLAY-ERR]', data.toString().slice(0, 300)));
+
+    cmd.on('error', (err) => {
+      console.error('[X PLAY] ffplay error:', err.message);
+      const error = new Error(
+        err?.code === 'ENOENT' ? 'FFPLAY_MISSING' : 'PLAYBACK_FAILED',
+      );
+      error.code = error.message;
+      error.cause = err;
+      finish(error);
+    });
+
+    cmd.on('close', (code, signal) => {
+      if (code === 0) {
+        playLog('⏹️ Play finished');
+        finish();
+        return;
+      }
+      /* Cancelled by stop() (or by a signal) is a normal outcome, not an error. */
+      if (signal || stopped) {
+        playLog(`⏹️ Playback cancelled (${signal || 'stopped'})`);
+        finish();
+        return;
+      }
+      finish(new Error(`Play exit code ${code}`));
+    });
+  });
 }
 
 async function playMp3(mp3Path, thumbnailPath, durationSec) {
-  try {
-    await fsp.unlink(mp3Path).catch(() => {});
-  } catch {}
+  const parsedSource = path.parse(mp3Path)
+  /* convertToMp3 always emits Ogg/Opus, so play from a distinct .ogg copy
+   * (`path.parse` guarantees the temp name can never equal the source). */
+  const tempOggPath = path.join(parsedSource.dir, `${parsedSource.name}_temp.ogg`)
+  /* Only throwaway copies inside TMP_ROOT may be deleted — cached songs survive. */
+  const removeSource = isInsideTmpRoot(mp3Path)
 
   try {
     await convertToMp3(
       mp3Path,
-      mp3Path.replace(/\.mp3$/, '_temp.mp3'),
+      tempOggPath,
       durationSec,
       thumbnailPath
-    );
+    )
   } catch (error) {
-    console.error('[X PLAY] FFmpeg conversion failed:', error?.message);
-    throw error;
+    console.error('[X PLAY] FFmpeg conversion failed:', error?.message)
+    await fsp.unlink(tempOggPath).catch(() => {})
+    throw error
   }
 
   return new Promise((resolve, reject) => {
@@ -191,7 +333,7 @@ async function playMp3(mp3Path, thumbnailPath, durationSec) {
       '-autoexit',
       '-nodisp',
       '-loglevel', 'error',
-      '-i', mp3Path.replace(/\.mp3$/, '_temp.mp3'),
+      '-i', tempOggPath,
     ], { windowsHide: true });
 
     cmd.stdout.on('data', d => console.log('[PLAY]', d.toString().slice(0,200)));
@@ -199,10 +341,14 @@ async function playMp3(mp3Path, thumbnailPath, durationSec) {
 
     cmd.on('error', (err) => {
       console.error('[X PLAY] ffplay error:', err.message);
+      fsp.unlink(tempOggPath).catch(() => {})
+      if (removeSource) fsp.unlink(mp3Path).catch(() => {})
       reject(err);
     });
 
     cmd.on('close', (code) => {
+      fsp.unlink(tempOggPath).catch(() => {})
+      if (removeSource) fsp.unlink(mp3Path).catch(() => {})
       if (code === 0) {
         playLog('⏹️ Play finished');
         resolve();
@@ -211,9 +357,6 @@ async function playMp3(mp3Path, thumbnailPath, durationSec) {
         reject(new Error(`Play exit code ${code}`));
       }
     });
-
-    process.on('SIGTERM', () => { cmd.kill('SIGTERM'); playLog('🔇 Play killed by SIGTERM'); });
-    process.on('SIGINT', () => { cmd.kill('SIGINT'); playLog('🔇 Play killed by SIGINT'); });
   });
 }
 
@@ -233,6 +376,33 @@ function safeName(value) {
     .replace(/\s+/g, '_')
     .slice(0, 80);
   return result || 'audio';
+}
+
+/* -------------------------------------------------------
+ * Song cache keys
+ * ----------------------------------------------------- */
+/* Stable cache filename for a resolved video. The videoId keeps two different
+ * videos with an identical title/author (covers, remixes) from colliding, and
+ * the .ogg extension matches what convertToMp3 actually produces. */
+function cachePathFor(video) {
+  const videoId =
+    video?.videoId ||
+    (video?.url?.match(/[?&]v=([^&#]+)/)?.[1]) ||
+    'unknown';
+  const base = safeName(
+    `${video?.title || 'audio'}_${video?.author?.name || 'unknown'}`,
+  );
+  return path.join(CACHE_ROOT, `${base}_${safeName(videoId)}.ogg`);
+}
+
+/* True when `target` lives inside TMP_ROOT (Windows-safe prefix comparison). */
+function isInsideTmpRoot(target) {
+  const resolvedTarget = path.resolve(String(target));
+  const resolvedRoot = path.resolve(TMP_ROOT);
+  return (
+    resolvedTarget === resolvedRoot ||
+    resolvedTarget.startsWith(resolvedRoot + path.sep)
+  );
 }
 
 /* -------------------------------------------------------
@@ -330,10 +500,12 @@ async function buildBypassArgs(extra = []) {
     /* Geo bypass */
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
-
-    /* Use the web client for YouTube extraction. */
-    '--extractor-args', 'youtube:player_client=web',
   ];
+
+  /* NOTE: deliberately no --extractor-args / player_client override here.
+   * Forcing a single client (youtube:player_client=web) causes
+   * "Requested format is not available" on unofficial videos; yt-dlp's
+   * automatic multi-client negotiation is far more reliable. */
 
   /* Pass cookies to the web clients whenever cookies.txt is available. */
   const cookiesPath = path.join(PROJECT_ROOT, 'cookies.txt');
@@ -539,7 +711,7 @@ export async function downloadVideo(url) {
 
   const args = await buildBypassArgs([
     '-f',
-    'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+    'bestvideo*+bestaudio/best',
     '--merge-output-format',
     'mp4',
     '-o',
@@ -696,4 +868,6 @@ export const playConfig = {
   CONCURRENCY,
   YTDLP_BIN,
   GEO_COUNTRY,
+  TMP_ROOT,
+  CACHE_ROOT,
 };
