@@ -115,22 +115,22 @@ function buildStaticArgs(quality = 60) {
   ]
 }
 
-function buildAnimatedArgs() {
-  return [
-    '-i', 'pipe:0',
-    '-t', String(ANIMATED_SECONDS),
-    '-vf', `fps=10,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '50',
-    '-f', 'webp', '-y', 'pipe:1'
-  ]
-}
+/* Progressively cheaper encodes for animated stickers: quality first, then fps,
+ * then resolution, and finally a shorter trim — whichever rung fits under
+ * TARGET_MAX_BYTES wins.
+ *   0: 512px 10fps q50   1: 512px 10fps q20   2: 512px 8fps q20
+ *   3: 384px  8fps q20   4: 256px  6fps q20   5: 256px 6fps q20 + 2s trim */
+function buildAdaptiveAnimatedArgs(attempt = 0) {
+  const dim = attempt >= 3 ? (attempt === 3 ? 384 : 256) : MAX_DIM
+  const fps = attempt >= 4 ? 6 : (attempt >= 2 ? 8 : 10)
+  const quality = attempt >= 1 ? 20 : 50
+  const seconds = attempt >= 5 ? ANIMATED_FALLBACK_SECONDS : ANIMATED_SECONDS
 
-function buildAnimatedLowQualityArgs() {
   return [
     '-i', 'pipe:0',
-    '-t', String(ANIMATED_FALLBACK_SECONDS),
-    '-vf', `fps=8,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '30',
+    '-t', String(seconds),
+    '-vf', `fps=${fps},scale=${dim}:${dim}:force_original_aspect_ratio=decrease,pad=${dim}:${dim}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(quality),
     '-f', 'webp', '-y', 'pipe:1'
   ]
 }
@@ -144,39 +144,51 @@ async function toSticker(buffer, { animated = false } = {}) {
     throw new StickerError('TOO_LARGE', `Source exceeds ${MAX_INPUT_BYTES / (1024 * 1024)}MB limit`)
   }
 
+  /* ---- animated: walk down quality/fps/size until it fits ---- */
+  if (animated) {
+    const source = buffer
+    let lastError = null
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        const output = await runFfmpegArgs(buildAdaptiveAnimatedArgs(attempt), source)
+        if (output.length > 0 && output.length <= TARGET_MAX_BYTES) return output
+        lastError = new StickerError(
+          'TOO_LARGE',
+          `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit at attempt ${attempt}`
+        )
+      } catch (error) {
+        if (error.code === 'FFMPEG_MISSING') throw error
+        lastError = error
+      }
+    }
+
+    /* Surface a real conversion failure if that is what killed every attempt;
+     * otherwise report the size limit. */
+    if (lastError && lastError.code !== 'TOO_LARGE') throw lastError
+    throw new StickerError(
+      'TOO_LARGE',
+      `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit even after compression`
+    )
+  }
+
+  /* ---- static ---- */
   let result
   let lastError
 
-  // Primary attempt (in-memory piping)
   try {
-    const args = animated ? buildAnimatedArgs() : buildStaticArgs()
-    result = await runFfmpegArgs(args, buffer)
+    result = await runFfmpegArgs(buildStaticArgs(), buffer)
   } catch (err) {
     lastError = err
     if (err.code === 'FFMPEG_MISSING') throw err
   }
 
-  if (!animated && result && result.length > TARGET_MAX_BYTES) {
+  if (result && result.length > TARGET_MAX_BYTES) {
     try {
       const retryResult = await runFfmpegArgs(buildStaticArgs(40), buffer)
       if (retryResult.length < result.length) result = retryResult
     } catch {
       // Keep the first result and report the size limit below.
-    }
-  }
-
-  // If animated result too large, retry with lower quality
-  if (animated && result && result.length > TARGET_MAX_BYTES) {
-    try {
-      const lowArgs = buildAnimatedLowQualityArgs()
-      const retryResult = await runFfmpegArgs(lowArgs, buffer)
-      if (retryResult.length <= TARGET_MAX_BYTES) {
-        result = retryResult
-      } else if (retryResult.length < result.length) {
-        result = retryResult
-      }
-    } catch (err) {
-      // Keep the first result if retry fails
     }
   }
 
@@ -187,7 +199,7 @@ async function toSticker(buffer, { animated = false } = {}) {
   if (result.length > TARGET_MAX_BYTES) {
     throw new StickerError(
       'TOO_LARGE',
-      `${animated ? 'Animated' : 'Static'} sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit`
+      `Static sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit`
     )
   }
 
