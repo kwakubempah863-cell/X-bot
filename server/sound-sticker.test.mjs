@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-import { WAProto } from '@whiskeysockets/baileys'
+import { WAProto, normalizeMessageContent } from '@whiskeysockets/baileys'
 
 import {
   installSoundStickerCodec,
@@ -14,6 +14,7 @@ import {
   readWireFields,
   sendSoundSticker,
   resolveSoundStickerTypeAttrs,
+  soundStickerHybridEnabled,
   toSoundTrack,
   prepareSoundStickerVisual,
   buildDefaultCover,
@@ -304,6 +305,100 @@ test('the default envelope carries no additionalAttributes', async () => {
 
 test('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {
   const runtime = fakeRuntime([])
+
+/* ---- hybrid payload (X_SS_HYBRID=1) ------------------------------------- */
+
+async function withHybrid(value, run) {
+  const previous = process.env.X_SS_HYBRID
+
+  if (value === undefined) delete process.env.X_SS_HYBRID
+  else process.env.X_SS_HYBRID = value
+
+  try {
+    return await run()
+  } finally {
+    if (previous === undefined) delete process.env.X_SS_HYBRID
+    else process.env.X_SS_HYBRID = previous
+  }
+}
+
+test('X_SS_HYBRID accepts the usual truthy spellings only', async () => {
+  for (const value of ['1', 'true', 'TRUE', ' on ', 'yes']) {
+    assert.equal(await withHybrid(value, async () => soundStickerHybridEnabled()), true, value)
+  }
+
+  for (const value of [undefined, '', '0', 'false', 'off', 'no', 'hybrid']) {
+    assert.equal(await withHybrid(value, async () => soundStickerHybridEnabled()), false, String(value))
+  }
+})
+
+test('the hybrid payload adds a silent sticker next to field 134', () => {
+  installSoundStickerCodec()
+
+  const content = buildSoundStickerContent({
+    stickerMessage: STICKER_MEDIA,
+    audioMessage: AUDIO_MEDIA,
+    hybrid: true
+  })
+
+  assert.ok(content.stickerMessage, 'a top-level sticker must be present')
+  assert.equal(Object.hasOwn(content.stickerMessage, 'audioMessage'), false,
+    'the top-level sticker must stay silent')
+  assert.equal(content.stickerMessage.url, STICKER_MEDIA.url)
+
+  const inside = content.soundStickerMessage.message.stickerMessage
+  assert.equal(inside.audioMessage.mimetype, 'audio/ogg; codecs=opus')
+
+  /* this is the point of the hybrid: Baileys' getMediaType() reads the
+   * normalized content, so it reports "sticker" again and the <enc> node gets
+   * mediatype=sticker */
+  const normalized = normalizeMessageContent(content)
+  assert.ok(normalized.stickerMessage, 'getMediaType() will report sticker')
+
+  const encoded = Buffer.from(WAProto.Message.encode(content).finish())
+  assert.deepEqual(fieldNames(readWireFields(encoded)), ['26:2', '134:2'])
+
+  const stickerOnly = readWireFields(encoded)[0]
+  const topSticker = WAProto.Message.StickerMessage.decode(stickerOnly.bytes)
+  assert.equal(topSticker.url, STICKER_MEDIA.url)
+})
+
+test('the default payload stays field 134 only', () => {
+  const content = buildSoundStickerContent({
+    stickerMessage: STICKER_MEDIA,
+    audioMessage: AUDIO_MEDIA
+  })
+
+  assert.equal(Object.hasOwn(content, 'stickerMessage'), false)
+  assert.ok(normalizeMessageContent(content).stickerMessage === undefined)
+})
+
+test('sendSoundSticker honours X_SS_HYBRID', async () => {
+  const captured = []
+
+  await withHybrid('1', () => sendSoundSticker(fakeRuntime(captured), '123@g.us', {
+    sticker: Buffer.from('sticker-bytes'),
+    audio: Buffer.from('audio-bytes'),
+    audioSeconds: 3
+  }))
+
+  const [sent] = captured
+  assert.ok(sent.message.stickerMessage, 'hybrid sends a top-level sticker')
+  assert.ok(sent.message.soundStickerMessage, 'and keeps field 134')
+
+  const encoded = Buffer.from(WAProto.Message.encode(sent.message).finish())
+  assert.deepEqual(fieldNames(readWireFields(encoded)), ['26:2', '134:2'])
+
+  const plain = []
+  await withHybrid(undefined, () => sendSoundSticker(fakeRuntime(plain), '123@g.us', {
+    sticker: Buffer.from('sticker-bytes'),
+    audio: Buffer.from('audio-bytes'),
+    audioSeconds: 3
+  }))
+
+  assert.equal(Object.hasOwn(plain[0].message, 'stickerMessage'), false)
+})
+
 
   await assert.rejects(
     () => sendSoundSticker(runtime, '123@g.us', {

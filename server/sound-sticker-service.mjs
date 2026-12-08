@@ -261,9 +261,16 @@ function quotedContextInfo(jid, quoted, userJid) {
   return contextInfo
 }
 
-/* Exported so tests can assert the exact wire shape without uploading. */
-function buildSoundStickerContent({ stickerMessage, audioMessage }) {
-  return {
+/* Exported so tests can assert the exact wire shape without uploading.
+ *
+ * `hybrid` also drops a silent copy of the sticker at the top level. Baileys
+ * derives the <enc> node's mediatype from the message content and cannot see
+ * inside field 134, so the extra copy makes getMediaType() answer "sticker"
+ * again — and recipients whose client does not understand sound stickers yet
+ * still get a normal sticker instead of nothing at all. The audio never goes
+ * into that copy; it stays inside the field 134 wrapper. */
+function buildSoundStickerContent({ stickerMessage, audioMessage, hybrid = false }) {
+  const content = {
     [SOUND_STICKER_KEY]: {
       message: {
         stickerMessage: {
@@ -273,6 +280,12 @@ function buildSoundStickerContent({ stickerMessage, audioMessage }) {
       }
     }
   }
+
+  if (hybrid) {
+    content.stickerMessage = { ...stickerMessage }
+  }
+
+  return content
 }
 
 /* ---- audio track --------------------------------------------------------- */
@@ -481,6 +494,15 @@ const SOUND_STICKER_TYPE_ATTRS = {
 }
 
 let loggedTypeAttrMode = null
+let loggedHybridPayload = null
+
+/* `X_SS_HYBRID=1` adds the silent top-level sticker next to field 134. Off by
+ * default — it is the experiment for the smax-invalid (479) rejection. */
+const HYBRID_TRUTHY = new Set(['1', 'true', 'on', 'yes'])
+
+function soundStickerHybridEnabled() {
+  return HYBRID_TRUTHY.has(String(process.env.X_SS_HYBRID ?? '').trim().toLowerCase())
+}
 
 function resolveSoundStickerTypeAttrs() {
   const raw = String(process.env.X_SS_TYPE_ATTR ?? '').trim().toLowerCase()
@@ -542,9 +564,12 @@ async function sendSoundSticker(runtime, jid, {
   const contextInfo = quotedContextInfo(jid, quoted, sock.user?.id)
   if (contextInfo) stickerMessage.contextInfo = contextInfo
 
+  const hybrid = soundStickerHybridEnabled()
+
   const content = buildSoundStickerContent({
     stickerMessage,
-    audioMessage: audioMedia.audioMessage
+    audioMessage: audioMedia.audioMessage,
+    hybrid
   })
 
   const messageId = generateMessageIDV2(sock.user?.id || '')
@@ -553,6 +578,13 @@ async function sendSoundSticker(runtime, jid, {
   if (loggedTypeAttrMode !== typeAttrMode) {
     loggedTypeAttrMode = typeAttrMode
     console.log(`[X SOUND STICKER] stanza type attr: ${typeAttrMode}`)
+  }
+
+  if (loggedHybridPayload !== hybrid) {
+    loggedHybridPayload = hybrid
+    console.log(
+      `[X SOUND STICKER] payload: ${hybrid ? 'hybrid (silent sticker + field 134)' : 'field 134 only'}`
+    )
   }
 
   await sock.relayMessage(jid, content, {
@@ -734,6 +766,7 @@ export {
   buildDefaultCover,
   sendSoundSticker,
   resolveSoundStickerTypeAttrs,
+  soundStickerHybridEnabled,
   handleSoundStickerFollowUp,
   setSoundStickerSession,
   peekSoundStickerSession,
