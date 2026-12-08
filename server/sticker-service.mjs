@@ -5,7 +5,9 @@
 import { spawn } from 'node:child_process'
 
 const MAX_DIM = 512
-const MAX_SECONDS = 6
+/* WhatsApp caps animated stickers at roughly 3 seconds; the fallback trims harder. */
+const ANIMATED_SECONDS = 3
+const ANIMATED_FALLBACK_SECONDS = 2
 const TARGET_MAX_BYTES = 500 * 1024
 const MAX_INPUT_BYTES = 15 * 1024 * 1024
 const MAX_OUTPUT_BYTES = 5 * 1024 * 1024
@@ -83,10 +85,12 @@ function runFfmpegArgs(args, inputBuffer = null, timeoutMs = FFMPEG_TIMEOUT_MS) 
     })
 
     ffmpeg.stdin.on('error', (err) => {
-      if (err.code !== 'EPIPE') {
-        ffmpeg.kill('SIGKILL')
-        finish(new StickerError('CONVERSION_FAILED', err.message))
-      }
+      /* EPIPE/EOF just mean ffmpeg stopped reading early, which is expected
+       * whenever -t trims a longer input. The close handler decides success
+       * from the exit code, so these are not failures. */
+      if (err.code === 'EPIPE' || err.code === 'EOF') return
+      ffmpeg.kill('SIGKILL')
+      finish(new StickerError('CONVERSION_FAILED', err.message))
     })
 
     if (inputBuffer) {
@@ -114,9 +118,9 @@ function buildStaticArgs(quality = 60) {
 function buildAnimatedArgs() {
   return [
     '-i', 'pipe:0',
-    '-t', String(MAX_SECONDS),
-    '-vf', `fps=15,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60',
+    '-t', String(ANIMATED_SECONDS),
+    '-vf', `fps=10,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '50',
     '-f', 'webp', '-y', 'pipe:1'
   ]
 }
@@ -124,9 +128,9 @@ function buildAnimatedArgs() {
 function buildAnimatedLowQualityArgs() {
   return [
     '-i', 'pipe:0',
-    '-t', String(MAX_SECONDS),
-    '-vf', `fps=10,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '50',
+    '-t', String(ANIMATED_FALLBACK_SECONDS),
+    '-vf', `fps=8,scale=${MAX_DIM}:${MAX_DIM}:force_original_aspect_ratio=decrease,pad=${MAX_DIM}:${MAX_DIM}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+    '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '30',
     '-f', 'webp', '-y', 'pipe:1'
   ]
 }
