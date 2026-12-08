@@ -463,10 +463,42 @@ async function buildDefaultCover({ seconds = 0 } = {}) {
 
 /* ---- sending ------------------------------------------------------------- */
 
+/* WhatsApp validates the stanza after the payload is encrypted, and the type
+ * hint on the outer <message> node is the one piece of that envelope we
+ * control. `X_SS_TYPE_ATTR` lets both candidates be compared on a live account
+ * without editing or redeploying:
+ *
+ *   off    (default) send no hint at all — closest to the reference senders
+ *   text   declare the stanza as text
+ *   media  declare it as media with mediatype=sticker
+ *
+ * The <enc> node attrs are derived inside Baileys from the message content, so
+ * they stay the same whichever mode is picked. */
+const SOUND_STICKER_TYPE_ATTRS = {
+  off: null,
+  text: { type: 'text' },
+  media: { type: 'media', mediatype: 'sticker' }
+}
+
+let loggedTypeAttrMode = null
+
+function resolveSoundStickerTypeAttrs() {
+  const raw = String(process.env.X_SS_TYPE_ATTR ?? '').trim().toLowerCase()
+
+  if (!raw) return { mode: 'off', attrs: null }
+
+  if (!Object.hasOwn(SOUND_STICKER_TYPE_ATTRS, raw)) {
+    console.warn(
+      `[X SOUND STICKER] unknown X_SS_TYPE_ATTR="${raw}" — expected off, text or media. Using off.`
+    )
+    return { mode: 'off', attrs: null }
+  }
+
+  return { mode: raw, attrs: SOUND_STICKER_TYPE_ATTRS[raw] }
+}
+
 /* Uploads both parts, then relays one message whose wire form is
- * Message.134 → Message → StickerMessage(+AudioMessage). `type`/`mediatype` are
- * pinned to media/sticker because the content type of field 134 is unknown to
- * Baileys, which would otherwise label the stanza as text. */
+ * Message.134 → Message → StickerMessage(+AudioMessage). */
 async function sendSoundSticker(runtime, jid, {
   sticker,
   audio,
@@ -516,10 +548,16 @@ async function sendSoundSticker(runtime, jid, {
   })
 
   const messageId = generateMessageIDV2(sock.user?.id || '')
+  const { mode: typeAttrMode, attrs: typeAttrs } = resolveSoundStickerTypeAttrs()
+
+  if (loggedTypeAttrMode !== typeAttrMode) {
+    loggedTypeAttrMode = typeAttrMode
+    console.log(`[X SOUND STICKER] stanza type attr: ${typeAttrMode}`)
+  }
 
   await sock.relayMessage(jid, content, {
     messageId,
-    additionalAttributes: { type: 'media', mediatype: 'sticker' }
+    ...(typeAttrs ? { additionalAttributes: typeAttrs } : {})
   })
 
   return { key: { remoteJid: jid, fromMe: true, id: messageId }, messageId }
@@ -695,6 +733,7 @@ export {
   prepareSoundStickerVisual,
   buildDefaultCover,
   sendSoundSticker,
+  resolveSoundStickerTypeAttrs,
   handleSoundStickerFollowUp,
   setSoundStickerSession,
   peekSoundStickerSession,

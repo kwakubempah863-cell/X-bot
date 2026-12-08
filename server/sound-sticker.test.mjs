@@ -13,6 +13,7 @@ import {
   quotedContextInfo,
   readWireFields,
   sendSoundSticker,
+  resolveSoundStickerTypeAttrs,
   toSoundTrack,
   prepareSoundStickerVisual,
   buildDefaultCover,
@@ -200,16 +201,31 @@ function fakeRuntime(capture) {
   }
 }
 
+/* Runs a callback with X_SS_TYPE_ATTR set, restoring the previous value. */
+async function withTypeAttr(value, run) {
+  const previous = process.env.X_SS_TYPE_ATTR
+
+  if (value === undefined) delete process.env.X_SS_TYPE_ATTR
+  else process.env.X_SS_TYPE_ATTR = value
+
+  try {
+    return await run()
+  } finally {
+    if (previous === undefined) delete process.env.X_SS_TYPE_ATTR
+    else process.env.X_SS_TYPE_ATTR = previous
+  }
+}
+
 test('sendSoundSticker relays one media stanza carrying both parts', async () => {
   const captured = []
   const runtime = fakeRuntime(captured)
 
-  await sendSoundSticker(runtime, '123@g.us', {
+  await withTypeAttr('media', () => sendSoundSticker(runtime, '123@g.us', {
     sticker: Buffer.from('sticker-bytes'),
     audio: Buffer.from('audio-bytes'),
     isAnimated: false,
     audioSeconds: 4
-  })
+  }))
 
   assert.equal(captured.length, 1)
 
@@ -234,6 +250,56 @@ test('sendSoundSticker relays one media stanza carrying both parts', async () =>
   /* and it really encodes to the undocumented field */
   const encoded = Buffer.from(WAProto.Message.encode(sent.message).finish())
   assert.deepEqual(fieldNames(readWireFields(encoded)), ['134:2'])
+})
+
+test('X_SS_TYPE_ATTR selects the stanza type hint, defaulting to none', async () => {
+  /* default: no hint at all */
+  assert.deepEqual(await withTypeAttr(undefined, async () => resolveSoundStickerTypeAttrs()), {
+    mode: 'off',
+    attrs: null
+  })
+
+  assert.deepEqual(await withTypeAttr('', async () => resolveSoundStickerTypeAttrs()), {
+    mode: 'off',
+    attrs: null
+  })
+
+  assert.deepEqual(await withTypeAttr('off', async () => resolveSoundStickerTypeAttrs()), {
+    mode: 'off',
+    attrs: null
+  })
+
+  assert.deepEqual(await withTypeAttr('text', async () => resolveSoundStickerTypeAttrs()), {
+    mode: 'text',
+    attrs: { type: 'text' }
+  })
+
+  assert.deepEqual(await withTypeAttr('media', async () => resolveSoundStickerTypeAttrs()), {
+    mode: 'media',
+    attrs: { type: 'media', mediatype: 'sticker' }
+  })
+
+  /* case and padding are tolerated */
+  assert.equal((await withTypeAttr('  MEDIA ', async () => resolveSoundStickerTypeAttrs())).mode, 'media')
+
+  /* typos fall back to off instead of sending something unintended */
+  assert.equal((await withTypeAttr('sticker', async () => resolveSoundStickerTypeAttrs())).mode, 'off')
+
+  /* inherited Object keys must not be treated as modes */
+  assert.equal((await withTypeAttr('constructor', async () => resolveSoundStickerTypeAttrs())).mode, 'off')
+  assert.equal((await withTypeAttr('__proto__', async () => resolveSoundStickerTypeAttrs())).mode, 'off')
+})
+
+test('the default envelope carries no additionalAttributes', async () => {
+  const captured = []
+
+  await withTypeAttr(undefined, () => sendSoundSticker(fakeRuntime(captured), '123@g.us', {
+    sticker: Buffer.from('sticker-bytes'),
+    audio: Buffer.from('audio-bytes'),
+    audioSeconds: 3
+  }))
+
+  assert.equal(Object.hasOwn(captured[0].options, 'additionalAttributes'), false)
 })
 
 test('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {
