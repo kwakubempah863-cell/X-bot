@@ -3,6 +3,9 @@
 /* -------------------------------------------------------------------------- */
 
 import { spawn } from 'node:child_process'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
 const MAX_DIM = 512
 /* WhatsApp caps animated stickers at roughly 3 seconds; the fallback trims harder. */
@@ -26,7 +29,7 @@ function ffmpegPath() {
   return process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
 }
 
-function runFfmpegArgs(args, inputBuffer = null, timeoutMs = FFMPEG_TIMEOUT_MS) {
+function runFfmpegArgs(args, inputBuffer = null, timeoutMs = FFMPEG_TIMEOUT_MS, outputPath = null) {
   return new Promise((resolve, reject) => {
     const ffmpeg = spawn(ffmpegPath(), args, {
       stdio: ['pipe', 'pipe', 'pipe']
@@ -49,15 +52,37 @@ function runFfmpegArgs(args, inputBuffer = null, timeoutMs = FFMPEG_TIMEOUT_MS) 
       finish(new StickerError('CONVERSION_FAILED', 'ffmpeg timed out'))
     }, timeoutMs)
 
-    ffmpeg.on('close', (code) => {
+    ffmpeg.on('close', async (code) => {
       if (settled) return
-      if (code === 0) {
-        finish(null, Buffer.concat(stdout))
-      } else {
+
+      if (code !== 0) {
         finish(new StickerError(
           'CONVERSION_FAILED',
           stderr.toString().trim() || `ffmpeg exited with code ${code}`
         ))
+        return
+      }
+
+      if (!outputPath) {
+        finish(null, Buffer.concat(stdout))
+        return
+      }
+
+      /* A seekable target is what lets ffmpeg fill in the RIFF and ANMF
+       * lengths, so read the finished file back as the sticker. */
+      try {
+        const stat = await fsp.stat(outputPath)
+        if (!stat.size) {
+          finish(new StickerError('CONVERSION_FAILED', 'ffmpeg produced no output'))
+          return
+        }
+        if (stat.size > MAX_OUTPUT_BYTES) {
+          finish(new StickerError('TOO_LARGE', 'Converted sticker exceeded the output size limit'))
+          return
+        }
+        finish(null, await fsp.readFile(outputPath))
+      } catch (error) {
+        finish(new StickerError('CONVERSION_FAILED', error.message))
       }
     })
 
@@ -120,7 +145,7 @@ function buildStaticArgs(quality = 60) {
  * TARGET_MAX_BYTES wins.
  *   0: 512px 10fps q50   1: 512px 10fps q20   2: 512px 8fps q20
  *   3: 384px  8fps q20   4: 256px  6fps q20   5: 256px 6fps q20 + 2s trim */
-function buildAdaptiveAnimatedArgs(attempt = 0) {
+function buildAdaptiveAnimatedArgs(attempt = 0, outputPath = 'pipe:1') {
   const dim = attempt >= 3 ? (attempt === 3 ? 384 : 256) : MAX_DIM
   const fps = attempt >= 4 ? 6 : (attempt >= 2 ? 8 : 10)
   const quality = attempt >= 1 ? 20 : 50
@@ -131,7 +156,7 @@ function buildAdaptiveAnimatedArgs(attempt = 0) {
     '-t', String(seconds),
     '-vf', `fps=${fps},scale=${dim}:${dim}:force_original_aspect_ratio=decrease,pad=${dim}:${dim}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
     '-loop', '0', '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(quality),
-    '-f', 'webp', '-y', 'pipe:1'
+    '-f', 'webp', '-y', outputPath
   ]
 }
 
@@ -164,31 +189,49 @@ async function toSticker(buffer, { animated = false } = {}) {
   /* ---- animated: walk down quality/fps/size until it fits ---- */
   if (animated) {
     const source = buffer
+    /* ffmpeg can only back-patch the RIFF length and the ANMF frame sizes when
+     * the output is seekable, so the animated encode goes to a temp file. */
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'xbot-sticker-'))
+    const outputPath = path.join(tempDir, 'sticker.webp')
     let lastError = null
 
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      try {
-        const output = await runFfmpegArgs(buildAdaptiveAnimatedArgs(attempt), source)
-        if (output.length > 0 && output.length <= TARGET_MAX_BYTES) {
-          return normalizeWebpHeader(output)
-        }
-        lastError = new StickerError(
-          'TOO_LARGE',
-          `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit at attempt ${attempt}`
-        )
-      } catch (error) {
-        if (error.code === 'FFMPEG_MISSING') throw error
-        lastError = error
-      }
-    }
+    try {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          const output = await runFfmpegArgs(
+            buildAdaptiveAnimatedArgs(attempt, outputPath),
+            source,
+            FFMPEG_TIMEOUT_MS,
+            outputPath
+          )
 
-    /* Surface a real conversion failure if that is what killed every attempt;
-     * otherwise report the size limit. */
-    if (lastError && lastError.code !== 'TOO_LARGE') throw lastError
-    throw new StickerError(
-      'TOO_LARGE',
-      `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit even after compression`
-    )
+          if (output.length > 0 && output.length <= TARGET_MAX_BYTES) {
+            return normalizeWebpHeader(output)
+          }
+
+          lastError = new StickerError(
+            'TOO_LARGE',
+            `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit at attempt ${attempt}`
+          )
+        } catch (error) {
+          if (error.code === 'FFMPEG_MISSING') throw error
+          lastError = error
+        }
+
+        /* Never let the next attempt reuse a stale file. */
+        await fsp.rm(outputPath, { force: true }).catch(() => {})
+      }
+
+      /* Surface a real conversion failure if that is what killed every attempt;
+       * otherwise report the size limit. */
+      if (lastError && lastError.code !== 'TOO_LARGE') throw lastError
+      throw new StickerError(
+        'TOO_LARGE',
+        `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit even after compression`
+      )
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    }
   }
 
   /* ---- static ---- */
