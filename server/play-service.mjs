@@ -538,7 +538,7 @@ async function buildBypassArgs(extra = [], {
     '--retries', '10',
     '--fragment-retries', '10',
     '--file-access-retries', '10',
-    '--extractor-retries', '5',
+    '--extractor-retries', '2',
     '--socket-timeout', '30',
     '--force-ipv4',
 
@@ -611,6 +611,13 @@ function isFormatUnavailableError(error) {
   return matchesMarkers(error, ['requested format is not available']);
 }
 
+/* A hung or very slow attempt must not end the request — the next attempt may
+ * answer instantly (direct vs proxied differ a lot in throughput). */
+function isTimeoutError(error) {
+  return error?.code === 'DOWNLOAD_TIMEOUT'
+    || matchesMarkers(error, ['download_timeout', 'download timeout']);
+}
+
 function makeBotCheckError(cause) {
   const error = new Error('YTDLP_BOT_CHECK');
   error.code = 'YTDLP_BOT_CHECK';
@@ -625,8 +632,8 @@ function makeForbiddenError(cause) {
   return error;
 }
 
-/* Runs yt-dlp and retries with the next strategy when YouTube bot-checks the
- * request or 403s the media URLs.
+/* Runs yt-dlp and retries with the next strategy when an attempt hits the bot
+ * check, a media 403, no usable formats, or the per-attempt timeout.
  * `playerClient` makes one extra attempt first with that client, ahead of the
  * PLAYER_CLIENT ladder. */
 async function runYtdlp(extra, {
@@ -663,12 +670,13 @@ async function runYtdlp(extra, {
       const botCheck = isBotCheckError(error);
       const forbidden = isMediaForbiddenError(error);
       const formatUnavailable = isFormatUnavailableError(error);
+      const timedOut = isTimeoutError(error);
 
-      if (!botCheck && !forbidden && !formatUnavailable) throw error;
+      if (!botCheck && !forbidden && !formatUnavailable && !timedOut) throw error;
       if (index === attempts.length - 1) {
         if (botCheck) throw makeBotCheckError(error);
         if (forbidden) throw makeForbiddenError(error);
-        /* No formats anywhere: let the caller map it (AUDIO_UNAVAILABLE). */
+        /* No formats or a timeout on every attempt: let the caller map it. */
         throw error;
       }
 
@@ -676,7 +684,9 @@ async function runYtdlp(extra, {
         ? 'YouTube bot check'
         : forbidden
           ? 'media 403'
-          : 'no formats';
+          : formatUnavailable
+            ? 'no formats'
+            : 'timeout';
 
       const next = attempts[index + 1];
       console.warn(
