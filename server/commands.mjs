@@ -104,7 +104,13 @@ import {
 
 import { playResolve, playConfig, downloadVideo, playSearch } from './play-service.mjs'
 
-import { downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
+import {
+  downloadMediaMessage,
+  normalizeMessageContent,
+  generateWAMessageFromContent,
+  prepareWAMessageMedia,
+  WAProto
+} from '@whiskeysockets/baileys'
 import { toSticker } from './sticker-service.mjs'
 
 import { getDevice } from '@whiskeysockets/baileys'
@@ -8006,6 +8012,36 @@ async function toWhatsAppSticker(webpBuffer, isAnimated) {
   return webpBuffer
 }
 
+/* Sends a sticker with `isAnimated` set on the proto. Baileys' sendMessage
+ * shortcut builds the StickerMessage without that flag, which leaves clients
+ * without any hint that the WebP is animated. Falls back to sendMessage if the
+ * manual relay path fails for any reason. */
+async function sendStickerMessage(runtime, jid, stickerBuffer, { quoted = null, isAnimated = false } = {}) {
+  const sock = runtime.sock
+
+  try {
+    const prepared = await prepareWAMessageMedia(
+      { sticker: stickerBuffer },
+      { upload: sock.waUploadToServer }
+    )
+
+    const waMessage = generateWAMessageFromContent(
+      jid,
+      WAProto.Message.fromObject({
+        stickerMessage: { ...prepared.stickerMessage, isAnimated }
+      }),
+      { userJid: sock.user?.id, quoted }
+    )
+
+    await sock.relayMessage(jid, waMessage.message, { messageId: waMessage.key.id })
+    return waMessage.key
+  } catch (error) {
+    console.warn('[X STICKER] relayMessage path failed, falling back to sendMessage:', error?.message || error)
+    const fallback = await sock.sendMessage(jid, { sticker: stickerBuffer }, quoted ? { quoted } : {})
+    return fallback?.key || null
+  }
+}
+
 const handleSticker = async (ctx, args) => {
   const { runtime, group, message, mentions = [] } = ctx
   const chatId = message?.key?.remoteJid
@@ -8067,7 +8103,7 @@ const handleSticker = async (ctx, args) => {
   const finalStickerBuffer = await toWhatsAppSticker(webpBuffer, isAnimated)
 
   try {
-    await runtime.sock.sendMessage(jid, { sticker: finalStickerBuffer }, { quoted: message })
+    await sendStickerMessage(runtime, jid, finalStickerBuffer, { quoted: message, isAnimated })
   } catch (error) {
     console.warn('[X STICKER] send failed:', error?.message || error)
     return `❌ Could not send that sticker: ${error?.message || 'unknown error'}`
