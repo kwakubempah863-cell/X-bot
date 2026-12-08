@@ -8044,7 +8044,9 @@ const handleSticker = async (ctx, args) => {
     try {
       await runtime.sock.sendMessage(chatId, { delete: message.key })
     } catch (error) {
-      console.warn('[X STICKER] could not delete command message:', error)
+      // Silent failure: the sticker was already sent, deleting the command
+      // message is a nice-to-have. A 403 here is normal if the bot isn't admin.
+      console.warn('[X STICKER] could not delete command message:', error?.message || error)
     }
   }
 
