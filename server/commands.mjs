@@ -8033,7 +8033,12 @@ const handleSticker = async (ctx, args) => {
   }
 
   const jid = chatId
-  await runtime.sock.sendMessage(jid, { sticker: webpBuffer }, { quoted: message })
+  try {
+    await runtime.sock.sendMessage(jid, { sticker: webpBuffer }, { quoted: message })
+  } catch (error) {
+    console.warn('[X STICKER] send failed:', error?.message || error)
+    return `❌ Could not send that sticker: ${error?.message || 'unknown error'}`
+  }
 
   if (chatId && message?.key?.id) {
     try {
@@ -8043,7 +8048,9 @@ const handleSticker = async (ctx, args) => {
     }
   }
 
-  return { text: null, mentions: [] }
+  /* The sticker is already sent — return null so the dispatcher does not try to
+   * send an empty text payload (Baileys rejects that with Invalid media type). */
+  return null
 }
 
 register(

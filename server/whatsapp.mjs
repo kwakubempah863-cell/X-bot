@@ -2956,7 +2956,7 @@ export class WhatsAppRuntime {
 
         if (cardBuffer) {
           await this.sendImage(jid, cardBuffer, responseText, responseMentions)
-        } else {
+        } else if (responseText) {
           await this.safeSendMessage(
             jid,
             { text: responseText, mentions: responseMentions },
