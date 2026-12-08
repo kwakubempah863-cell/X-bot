@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { PDFDocument } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
+import { Sticker, StickerTypes } from 'wa-sticker-formatter'
 import { getSystemStats } from './utils/stats.mjs'
 
 import {
@@ -7975,6 +7976,36 @@ export function commandList() {
    STICKER — Convert media to WEBP sticker
    ─────────────────────── */
 
+/* WhatsApp's animated sticker ceiling; mirrors TARGET_MAX_BYTES in sticker-service. */
+const STICKER_MAX_BYTES = 500 * 1024
+
+/* Adds the sticker-pack metadata WhatsApp expects (EXIF pack/author). The
+ * formatter re-encodes, which can push an already-compressed sticker back over
+ * the cap, so try a lower quality and finally fall back to the raw buffer. */
+async function toWhatsAppSticker(webpBuffer, isAnimated) {
+  for (const quality of [80, 50]) {
+    try {
+      const formatted = await new Sticker(webpBuffer, {
+        pack: 'Velvet Devil',
+        author: 'X-Bot',
+        type: isAnimated ? StickerTypes.ANIMATED : StickerTypes.DEFAULT,
+        quality
+      }).toBuffer()
+
+      if (formatted?.length && formatted.length <= STICKER_MAX_BYTES) return formatted
+
+      console.warn(
+        `[X STICKER] metadata pass at quality ${quality} produced ${formatted?.length ?? 0} bytes, retrying`
+      )
+    } catch (error) {
+      console.warn(`[X STICKER] metadata pass failed (quality ${quality}):`, error?.message || error)
+      break
+    }
+  }
+
+  return webpBuffer
+}
+
 const handleSticker = async (ctx, args) => {
   const { runtime, group, message, mentions = [] } = ctx
   const chatId = message?.key?.remoteJid
@@ -8033,8 +8064,10 @@ const handleSticker = async (ctx, args) => {
   }
 
   const jid = chatId
+  const finalStickerBuffer = await toWhatsAppSticker(webpBuffer, isAnimated)
+
   try {
-    await runtime.sock.sendMessage(jid, { sticker: webpBuffer }, { quoted: message })
+    await runtime.sock.sendMessage(jid, { sticker: finalStickerBuffer }, { quoted: message })
   } catch (error) {
     console.warn('[X STICKER] send failed:', error?.message || error)
     return `❌ Could not send that sticker: ${error?.message || 'unknown error'}`
