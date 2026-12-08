@@ -6591,6 +6591,7 @@ register(
         DOWNLOAD_TIMEOUT: '❌ The audio download timed out.',
         AUDIO_UNAVAILABLE: '❌ Audio is unavailable for this result.',
         YTDLP_BOT_CHECK: '❌ YouTube is blocking the request. Ask the bot owner to refresh cookies.txt.',
+        YTDLP_FORBIDDEN: '❌ YouTube refused the audio download. Please try again in a moment.',
         CONVERSION_FAILED: '❌ Failed to convert the audio to MP3.'
       }
 

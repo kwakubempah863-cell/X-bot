@@ -557,9 +557,26 @@ const BOT_CHECK_MARKERS = [
   'confirm you are not a bot',
 ];
 
-function isBotCheckError(error) {
+/* A 403 shows up when the CDN rejects the media URLs a given client handed out
+ * (seen with android_vr and with tv behind the proxy). The URLs are already
+ * fixed for that run, so the only cure is re-extracting with another client. */
+const MEDIA_FORBIDDEN_MARKERS = [
+  'http error 403',
+  'error 403',
+  'unable to download video data',
+];
+
+function matchesMarkers(error, markers) {
   const text = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
-  return BOT_CHECK_MARKERS.some((marker) => text.includes(marker));
+  return markers.some((marker) => text.includes(marker));
+}
+
+function isBotCheckError(error) {
+  return matchesMarkers(error, BOT_CHECK_MARKERS);
+}
+
+function isMediaForbiddenError(error) {
+  return matchesMarkers(error, MEDIA_FORBIDDEN_MARKERS);
 }
 
 function makeBotCheckError(cause) {
@@ -569,16 +586,32 @@ function makeBotCheckError(cause) {
   return error;
 }
 
-/* Runs yt-dlp and, when YouTube bot-checks the request, retries without cookies
- * and then with a token-free client before giving up. */
-async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}) {
+function makeForbiddenError(cause) {
+  const error = new Error('YTDLP_FORBIDDEN');
+  error.code = 'YTDLP_FORBIDDEN';
+  error.stderr = cause?.stderr || '';
+  return error;
+}
+
+/* Runs yt-dlp and retries with the next strategy when YouTube bot-checks the
+ * request or 403s the media URLs.
+ * `playerClient` makes one extra attempt first with that client (media
+ * downloads try android_vr before falling back to the standard ladder). */
+async function runYtdlp(extra, {
+  timeoutMs = TIMEOUT_MS,
+  label = 'yt-dlp',
+  playerClient = null,
+} = {}) {
   /* Direct first (fast path); the proxy is the last resort because routing
    * downloads through it costs ~3.5x throughput (measured). */
-  const attempts = [
+  const ladder = [
     { cookies: true, playerClient: PLAYER_CLIENT, proxy: null },
     { cookies: false, playerClient: PLAYER_CLIENT, proxy: null },
     { cookies: false, playerClient: PLAYER_CLIENT_FALLBACK, proxy: PROXY_URL },
   ];
+  const attempts = playerClient
+    ? [{ cookies: true, playerClient, proxy: null }, ...ladder]
+    : ladder;
 
   let lastError = null;
 
@@ -595,12 +628,15 @@ async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}
     } catch (error) {
       lastError = error;
 
-      if (!isBotCheckError(error)) throw error;
-      if (index === attempts.length - 1) throw makeBotCheckError(error);
+      const botCheck = isBotCheckError(error);
+      if (!botCheck && !isMediaForbiddenError(error)) throw error;
+      if (index === attempts.length - 1) {
+        throw botCheck ? makeBotCheckError(error) : makeForbiddenError(error);
+      }
 
       const next = attempts[index + 1];
       console.warn(
-        `[X PLAY] ${label}: YouTube bot check (${settings}) — retrying with`,
+        `[X PLAY] ${label}: ${botCheck ? 'YouTube bot check' : 'media 403'} (${settings}) — retrying with`,
         `cookies=${next.cookies} client=${next.playerClient} proxy=${next.proxy || 'none'}`,
       );
     }
@@ -689,11 +725,17 @@ async function downloadAudio(url, outputPath) {
       '-o', outputPath,
       '--',
       url,
-    ], { timeoutMs: Math.max(TIMEOUT_MS, 120000), label: 'audio' });
+    ], {
+      timeoutMs: Math.max(TIMEOUT_MS, 120000),
+      label: 'audio',
+      /* Try android_vr first for the media download; if the CDN 403s its URLs
+       * the retry ladder falls through to the tv,default clients. */
+      playerClient: 'android_vr',
+    });
   } catch (error) {
     console.error('[X PLAY] Raw yt-dlp failure:', error.stderr || error.message);
-    /* Every attempt hit the bot check — surface it as a cookie problem. */
-    if (error?.code === 'YTDLP_BOT_CHECK') throw error;
+    /* Every attempt failed the same way — surface the specific reason. */
+    if (error?.code === 'YTDLP_BOT_CHECK' || error?.code === 'YTDLP_FORBIDDEN') throw error;
     const stderr = String(error?.stderr || '');
     const combined = (stderr + ' ' + String(error?.message || '')).toLowerCase();
 
