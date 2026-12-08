@@ -492,6 +492,7 @@ async function buildBypassArgs(extra = [], {
     '--no-warnings',
     '--no-playlist',
     '--ignore-config',
+    '--proxy', 'http://100.81.205.126:8888',
     '--no-check-certificates',
 
     /* Retries — survive throttling and transient blocks */
