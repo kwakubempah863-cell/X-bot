@@ -3323,6 +3323,334 @@ for (const action of ['kick', 'promote', 'demote']) {
 }
 
 /* ───────────────────────
+   HIJACK — take the group over (owner only)
+   ─────────────────────── */
+
+/* Demoting every admin is the most destructive thing this bot can do, so the
+ * previous admin list and the previous settings are snapshotted first and
+ * `.unhijack` puts them back. Snapshots live in memory and expire after an
+ * hour; having an undo is what makes a single-tap command acceptable. */
+const hijackSnapshots = new Map()
+const HIJACK_SNAPSHOT_TTL_MS = 60 * 60 * 1000
+
+function isGroupAdminEntry(participant) {
+  return participant?.admin === 'admin' || participant?.admin === 'superadmin'
+}
+
+function participantIdentityKeys(participant) {
+  return new Set(
+    [participant?.id, participant?.jid, participant?.lid, participant?.phoneNumber]
+      .flatMap(participantJidKeys)
+  )
+}
+
+/* Every identifier that must survive the demotion: the bot (phone and LID
+ * forms) and whoever asked for the hijack. A participant that matches one of
+ * those also contributes its other identifiers, which is what stops a
+ * LID-addressed copy of the bot from being demoted with everyone else. */
+function hijackKeepKeys(participants, keepJids) {
+  const keep = new Set(keepJids.filter(Boolean).flatMap(participantJidKeys))
+
+  for (const participant of participants) {
+    const keys = participantIdentityKeys(participant)
+    if ([...keys].some((key) => keep.has(key))) {
+      for (const key of keys) keep.add(key)
+    }
+  }
+
+  return keep
+}
+
+function isKeptParticipant(participant, keep) {
+  return [...participantIdentityKeys(participant)].some((key) => keep.has(key))
+}
+
+/* Admins WhatsApp refuses to demote (the creator) are remembered, so a repeat
+ * `.hijack` does not fire doomed update IQs at the server again. */
+function isProtectedParticipant(participant, protectedKeys) {
+  if (!protectedKeys.size) return false
+  return [...participantIdentityKeys(participant)].some((key) => protectedKeys.has(key))
+}
+
+async function hijackPreflight(ctx) {
+  const { runtime, group, sender, message } = ctx
+
+  if (!group?.group_id?.endsWith('@g.us')) {
+    return { error: '❌ .hijack only works inside a group.' }
+  }
+
+  const identity = identityFromMessage(message || {})
+  identity.jid = sender
+
+  if (!runtime.isOwner(identity)) {
+    return { error: '👑 Only the owner can hijack a group.' }
+  }
+
+  let metadata
+  try {
+    metadata = await runtime.sock.groupMetadata(group.group_id)
+  } catch (error) {
+    console.warn('[X HIJACK] metadata failed:', error?.message || error)
+    return { error: '❌ Could not read the group. Nothing was changed.' }
+  }
+
+  const participants = metadata?.participants || []
+  const botJids = [runtime.sock?.user?.id, runtime.sock?.user?.lid].filter(Boolean)
+
+  const botIsAdmin = participants.some((participant) =>
+    botJids.some((jid) => isGroupAdminParticipant(participant, jid))
+  )
+
+  if (!botIsAdmin) {
+    return {
+      error: '❌ X must be a group admin before it can take this group over.'
+    }
+  }
+
+  const keep = hijackKeepKeys(participants, [...botJids, sender])
+  const protectedKeys = new Set(
+    (hijackSnapshots.get(group.group_id)?.protected || []).flatMap(participantJidKeys)
+  )
+  const admins = participants.filter(isGroupAdminEntry)
+  const others = admins.filter(
+    (participant) =>
+      !isKeptParticipant(participant, keep) &&
+      !isProtectedParticipant(participant, protectedKeys)
+  )
+  const senderIsAdmin = participants.some((participant) =>
+    isGroupAdminParticipant(participant, sender)
+  )
+
+  return { metadata, participants, admins, others, senderIsAdmin, keep }
+}
+
+const handleHijack = async (ctx) => {
+  const { runtime, group, sender } = ctx
+  const verdict = await hijackPreflight(ctx)
+
+  if (verdict.error) return verdict.error
+
+  const { metadata, others, senderIsAdmin } = verdict
+  const groupId = group.group_id
+
+  const alreadyHijacked =
+    others.length === 0 &&
+    senderIsAdmin &&
+    Boolean(metadata.announce) &&
+    Boolean(metadata.restrict)
+
+  if (alreadyHijacked) {
+    return [
+      '╬───「 💀 ALREADY HIJACKED 」───╬',
+      '│ X and you are the only admins.',
+      '│ Announcements locked, group info locked.',
+      '│ .unhijack puts the old admins back',
+      '╬──────────────────────╬'
+    ].join('\n')
+  }
+
+  /* Snapshot before anything changes, so .unhijack always has the truth. */
+  hijackSnapshots.set(groupId, {
+    at: Date.now(),
+    admins: others.map((participant) => participant.id).filter(Boolean),
+    announce: Boolean(metadata.announce),
+    restrict: Boolean(metadata.restrict)
+  })
+
+  try {
+    /* Promote the caller first: if the demotions then fail halfway the group
+     * still has an owner-admin instead of only the bot. */
+    let promoted = false
+
+    if (!senderIsAdmin) {
+      const promoteResult = await runtime.groupParticipantAction(groupId, [sender], 'promote')
+      promoted = (promoteResult || []).some((entry) => String(entry?.status) === '200')
+
+      if (!promoted) {
+        hijackSnapshots.delete(groupId)
+        return '❌ Could not make you an admin, so the group was left untouched.'
+      }
+    }
+
+    const demoted = []
+    const failed = []
+
+    if (others.length) {
+      const demoteResult = await runtime.groupParticipantAction(
+        groupId,
+        others.map((participant) => participant.id),
+        'demote'
+      )
+
+      for (const entry of demoteResult || []) {
+        if (String(entry?.status) === '200') demoted.push(entry.jid)
+        else failed.push({ jid: entry?.jid, status: String(entry?.status) })
+      }
+    }
+
+    /* Lock both halves: only admins can talk, and only admins can edit the
+     * name, icon or description. */
+    const lockNotes = []
+
+    try {
+      await runtime.setGroupMuted(groupId)
+      lockNotes.push('announcements')
+    } catch (error) {
+      console.warn('[X HIJACK] announcement lock failed:', error?.message || error)
+    }
+
+    try {
+      await runtime.setGroupInfoLocked(groupId, true)
+      lockNotes.push('group info')
+    } catch (error) {
+      console.warn('[X HIJACK] info lock failed:', error?.message || error)
+    }
+
+    addAudit(groupId, sender, 'hijack', `demoted:${demoted.length} failed:${failed.length}`)
+
+    /* Remember whoever WhatsApp refused to demote, so the next run neither
+     * retries them nor claims the group is already clean. */
+    const snapshot = hijackSnapshots.get(groupId)
+    if (snapshot && failed.length) {
+      snapshot.protected = [
+        ...(snapshot.protected || []),
+        ...failed.map((entry) => entry.jid).filter(Boolean)
+      ]
+    }
+
+    const ownerMention = memberMention(runtime, groupId, sender)
+
+    return {
+      text: [
+        '╬───「 💀 GROUP HIJACKED 」───╬',
+        `│ Admins: X + ${ownerMention.text}`,
+        `│ Demoted: ${demoted.length}`,
+        promoted ? '│ You were promoted to admin' : '│ You were already admin',
+        `│ Skipped: ${failed.length}${failed.length ? ' (creator or protected)' : ''}`,
+        `│ Locked: ${lockNotes.length ? lockNotes.join(' + ') : 'nothing — check X admin rights'}`,
+        '│ .unhijack restores the previous admins',
+        '╬──────────────────────╬'
+      ].join('\n'),
+      mentions: ownerMention.jid ? [ownerMention.jid] : []
+    }
+  } catch (error) {
+    console.warn('[X HIJACK] failed:', error?.message || error)
+    return `❌ Hijack stopped: ${error?.message || 'unknown error'}. .unhijack can undo what went through.`
+  }
+}
+
+const handleUnhijack = async (ctx) => {
+  const { runtime, group, sender, message } = ctx
+
+  if (!group?.group_id?.endsWith('@g.us')) {
+    return '❌ .unhijack only works inside a group.'
+  }
+
+  const identity = identityFromMessage(message || {})
+  identity.jid = sender
+
+  if (!runtime.isOwner(identity)) {
+    return '👑 Only the owner can undo a hijack.'
+  }
+
+  const groupId = group.group_id
+  const snapshot = hijackSnapshots.get(groupId)
+
+  if (snapshot && Date.now() - snapshot.at > HIJACK_SNAPSHOT_TTL_MS) {
+    hijackSnapshots.delete(groupId)
+  }
+
+  const usable = hijackSnapshots.get(groupId)
+  const notes = []
+
+  try {
+    await runtime.setGroupUnmuted(groupId)
+    notes.push('announcements open')
+  } catch (error) {
+    console.warn('[X UNHIJACK] announcement unlock failed:', error?.message || error)
+  }
+
+  try {
+    await runtime.setGroupInfoLocked(groupId, false)
+    notes.push('group info open')
+  } catch (error) {
+    console.warn('[X UNHIJACK] info unlock failed:', error?.message || error)
+  }
+
+  let restored = 0
+  let missing = 0
+
+  if (usable?.admins?.length) {
+    let present = new Set()
+
+    try {
+      const metadata = await runtime.sock.groupMetadata(groupId)
+      present = new Set(
+        (metadata?.participants || []).flatMap((participant) => [
+          ...participantIdentityKeys(participant)
+        ])
+      )
+    } catch (error) {
+      console.warn('[X UNHIJACK] metadata failed:', error?.message || error)
+    }
+
+    /* Only re-promote the admins who are still in the group. */
+    const back = usable.admins.filter((jid) =>
+      [...participantJidKeys(jid)].some((key) => present.has(key))
+    )
+
+    missing = usable.admins.length - back.length
+
+    if (back.length) {
+      try {
+        const result = await runtime.groupParticipantAction(groupId, back, 'promote')
+        restored = (result || []).filter((entry) => String(entry?.status) === '200').length
+      } catch (error) {
+        console.warn('[X UNHIJACK] re-promote failed:', error?.message || error)
+      }
+    }
+  }
+
+  hijackSnapshots.delete(groupId)
+  addAudit(groupId, sender, 'unhijack', `restored:${restored}`)
+
+  return [
+    '╬───「 🩸 HIJACK REVERSED 」───╬',
+    `│ Unlocked: ${notes.length ? notes.join(' + ') : 'nothing'}`,
+    usable?.admins?.length
+      ? `│ Re-promoted: ${restored}${missing ? ` (${missing} left the group)` : ''}`
+      : '│ No snapshot left — admins were not restored',
+    '╬──────────────────────╬'
+  ].join('\n')
+}
+
+register(
+  'hijack',
+  {
+    category: 'moderation',
+    description: '💀 Take the group over: demote every other admin and lock it (owner only)',
+    usage: '.hijack | .unhijack',
+    owner: true,
+    admin: true
+  },
+  handleHijack
+)
+
+register(
+  'unhijack',
+  {
+    category: 'moderation',
+    description: '🩸 Undo .hijack: unlock the group and re-promote the old admins',
+    usage: '.unhijack',
+    owner: true,
+    admin: true,
+    /* An undo must never be stuck behind the action it undoes. */
+    noCooldown: true
+  },
+  handleUnhijack
+)
+
+/* ───────────────────────
    PROFILE / RANK
    ─────────────────────── */
 
@@ -8488,7 +8816,10 @@ export async function executeCommand(ctx, name, args) {
     return '🛡️ Admin permission required.'
   }
 
-  if (command.admin && ctx.group?.group_id) {
+  /* Admin commands are rate limited per sender, because each one costs group
+   * IQs and bursts get accounts banned. Restorative commands can opt out with
+   * `noCooldown` so an undo is never delayed by the action it undoes. */
+  if (command.admin && ctx.group?.group_id && !command.noCooldown) {
     const now = Date.now()
     for (const [key, expiresAt] of groupModificationCooldowns) {
       if (expiresAt <= now) groupModificationCooldowns.delete(key)

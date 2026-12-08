@@ -3360,6 +3360,53 @@ export class WhatsAppRuntime {
 
 
   /* -----------------------------------------------------
+   * Group info lock (only admins may edit name/icon/description)
+   * --------------------------------------------------- */
+
+  async setGroupInfoLocked(groupId, locked = true) {
+    if (!this.isConnected()) throw new Error('WhatsApp is disconnected.')
+    if (!String(groupId || '').endsWith('@g.us')) {
+      throw new Error('This command can only be used inside a group.')
+    }
+
+    try {
+      const result = await this.sock.groupSettingUpdate(
+        groupId,
+        locked ? 'locked' : 'unlocked'
+      )
+
+      updateGroupSettings(this.tenantId, groupId, { settings: { restrict: locked } })
+
+      try {
+        await this.syncGroup(groupId)
+      } catch (syncError) {
+        console.warn(
+          '[X GROUP] Lock change succeeded but sync failed:',
+          syncError?.message || syncError
+        )
+      }
+
+      return result
+    } catch (error) {
+      const code = error?.output?.statusCode || error?.statusCode
+      if ([428, 408, 503, 500].includes(code)) {
+        this.markDisconnected(error)
+        this.scheduleReconnect(2500)
+      }
+
+      const message = String(error?.message || '')
+      if (/not authorized|forbidden|admin/i.test(message)) {
+        throw new Error(
+          'X must be a group admin to change who can edit this group.'
+        )
+      }
+
+      throw error
+    }
+  }
+
+
+  /* -----------------------------------------------------
    * Group participant actions
    * --------------------------------------------------- */
 
