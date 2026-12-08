@@ -135,6 +135,23 @@ function buildAdaptiveAnimatedArgs(attempt = 0) {
   ]
 }
 
+/* ffmpeg cannot back-patch the RIFF length when it streams animated WebP to a
+ * pipe, so it leaves the size field at zero and strict demuxers reject the file
+ * outright. Repair it once, right after conversion. */
+function normalizeWebpHeader(buffer) {
+  if (
+    buffer
+    && buffer.length > 12
+    && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    && buffer.readUInt32LE(4) === 0
+  ) {
+    buffer.writeUInt32LE(buffer.length - 8, 4)
+  }
+
+  return buffer
+}
+
 async function toSticker(buffer, { animated = false } = {}) {
   if (!buffer || !Buffer.isBuffer(buffer)) {
     throw new StickerError('UNSUPPORTED', 'No input buffer provided')
@@ -152,7 +169,9 @@ async function toSticker(buffer, { animated = false } = {}) {
     for (let attempt = 0; attempt < 6; attempt += 1) {
       try {
         const output = await runFfmpegArgs(buildAdaptiveAnimatedArgs(attempt), source)
-        if (output.length > 0 && output.length <= TARGET_MAX_BYTES) return output
+        if (output.length > 0 && output.length <= TARGET_MAX_BYTES) {
+          return normalizeWebpHeader(output)
+        }
         lastError = new StickerError(
           'TOO_LARGE',
           `Animated sticker exceeds ${TARGET_MAX_BYTES / 1024}KB limit at attempt ${attempt}`
@@ -203,7 +222,7 @@ async function toSticker(buffer, { animated = false } = {}) {
     )
   }
 
-  return result
+  return normalizeWebpHeader(result)
 }
 
 export { StickerError, toSticker }

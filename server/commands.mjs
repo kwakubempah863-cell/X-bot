@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { PDFDocument } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
+import { randomUUID } from 'node:crypto'
 import { getSystemStats } from './utils/stats.mjs'
 
 import {
@@ -7981,6 +7982,62 @@ export function commandList() {
    STICKER — Convert media to WEBP sticker
    ─────────────────────── */
 
+/* WhatsApp reads the sticker-pack JSON from the EXIF UserComment, so the chunk
+ * payload has to carry this TIFF header in front of the JSON — a bare JSON
+ * string is not valid EXIF. */
+const EXIF_TIFF_HEADER = Buffer.from([
+  0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+  0x01, 0x00, 0x41, 0x4a, 0x02, 0x00, 0x01, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00
+])
+
+/* Adds the EXIF pack chunk by splicing it into the container. The encoded
+ * frames are never touched, so animation and size stay exactly as ffmpeg
+ * produced them. */
+function addWebpExif(webpBuffer, packName = 'Velvet Devil', authorName = 'X-Bot') {
+  const jsonBuffer = Buffer.from(JSON.stringify({
+    'sticker-pack-id': randomUUID(),
+    'sticker-pack-name': packName,
+    'sticker-pack-publisher': authorName,
+    emojis: ['🥀']
+  }), 'utf8')
+
+  const payload = Buffer.concat([EXIF_TIFF_HEADER, jsonBuffer])
+  const size = Buffer.alloc(4)
+  size.writeUInt32LE(payload.length, 0)
+  const pad = payload.length % 2 ? Buffer.from([0]) : Buffer.alloc(0)
+  const exifChunk = Buffer.concat([Buffer.from('EXIF', 'ascii'), size, payload, pad])
+
+  /* Walk the real chunk table: EXIF goes in front of the image/animation chunks
+   * so ANIM keeps preceding the ANMF frames. */
+  let insertPos = 12
+  let vp8xFlagsOffset = -1
+  let offset = 12
+  while (offset + 8 <= webpBuffer.length) {
+    const tag = webpBuffer.subarray(offset, offset + 4).toString('ascii')
+    const chunkSize = webpBuffer.readUInt32LE(offset + 4)
+    if (tag === 'VP8X') vp8xFlagsOffset = offset + 8
+    if (tag === 'ANIM' || tag === 'ANMF' || tag === 'VP8 ' || tag === 'VP8L') {
+      insertPos = offset
+      break
+    }
+    offset += 8 + chunkSize + (chunkSize % 2)
+  }
+
+  const out = Buffer.concat([
+    webpBuffer.subarray(0, insertPos),
+    exifChunk,
+    webpBuffer.subarray(insertPos)
+  ])
+
+  /* Advertise the chunk in VP8X, otherwise strict demuxers skip it. */
+  if (vp8xFlagsOffset > 0) out[vp8xFlagsOffset] |= 0x08
+
+  out.writeUInt32LE(out.length - 8, 4)
+  return out
+}
+
 /* Sends a sticker with `isAnimated` set on the proto. Baileys' sendMessage
  * shortcut builds the StickerMessage without that flag, which leaves clients
  * without any hint that the WebP is animated. Falls back to sendMessage if the
@@ -8069,9 +8126,10 @@ const handleSticker = async (ctx, args) => {
   }
 
   const jid = chatId
+  const finalStickerBuffer = addWebpExif(webpBuffer, 'Velvet Devil', 'X-Bot')
 
   try {
-    await sendStickerMessage(runtime, jid, webpBuffer, { quoted: message, isAnimated })
+    await sendStickerMessage(runtime, jid, finalStickerBuffer, { quoted: message, isAnimated })
   } catch (error) {
     console.warn('[X STICKER] send failed:', error?.message || error)
     return `❌ Could not send that sticker: ${error?.message || 'unknown error'}`
