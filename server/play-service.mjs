@@ -489,9 +489,10 @@ function runProcess(
 /* -------------------------------------------------------
  * BYPASS: build yt-dlp args with all the tricks
  * ----------------------------------------------------- */
-/* Player-client ladder — attempt 1 uses PLAYER_CLIENT, later attempts fall back.
- * mweb is the only client that reliably accepts PO Tokens from datacenter IPs. */
-const PLAYER_CLIENT = 'mweb';
+/* Player-client ladder. `tv,default` behind the proxy is the combination that
+ * actually downloads from datacenter IPs; the fallback client set is kept for
+ * when tv,default stops working. */
+const PLAYER_CLIENT = 'tv,default';
 const PLAYER_CLIENT_FALLBACK = 'web_safari,tv';
 
 /* Last-resort proxy (Tailscale). Only used by the final fallback attempt —
@@ -633,24 +634,17 @@ function makeForbiddenError(cause) {
 }
 
 /* Runs yt-dlp and retries with the next strategy when an attempt hits the bot
- * check, a media 403, no usable formats, or the per-attempt timeout.
- * `playerClient` makes one extra attempt first with that client, ahead of the
- * PLAYER_CLIENT ladder. */
-async function runYtdlp(extra, {
-  timeoutMs = TIMEOUT_MS,
-  label = 'yt-dlp',
-  playerClient = null,
-} = {}) {
-  /* Direct first (fast path); the proxy is the last resort because routing
-   * downloads through it costs ~3.5x throughput (measured). */
-  const ladder = [
-    { cookies: true, playerClient: PLAYER_CLIENT, proxy: null },
+ * check, a media 403, no usable formats, or the per-attempt timeout. */
+async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}) {
+  /* Proxied first: `tv,default` through the proxy is what actually downloads
+   * from a flagged datacenter IP. Direct is kept for when the proxy node is
+   * down, and the fallback client set as a last resort. */
+  const attempts = [
+    { cookies: true, playerClient: PLAYER_CLIENT, proxy: PROXY_URL },
+    { cookies: false, playerClient: PLAYER_CLIENT, proxy: PROXY_URL },
     { cookies: false, playerClient: PLAYER_CLIENT, proxy: null },
     { cookies: false, playerClient: PLAYER_CLIENT_FALLBACK, proxy: PROXY_URL },
   ];
-  const attempts = playerClient
-    ? [{ cookies: true, playerClient, proxy: null }, ...ladder]
-    : ladder;
 
   let lastError = null;
 
