@@ -489,9 +489,10 @@ function runProcess(
 /* -------------------------------------------------------
  * BYPASS: build yt-dlp args with all the tricks
  * ----------------------------------------------------- */
-/* Player-client ladder — attempt 1 uses PLAYER_CLIENT, later attempts fall back. */
-const PLAYER_CLIENT = 'tv,default';
-const PLAYER_CLIENT_FALLBACK = 'android_vr,tv';
+/* Player-client ladder — attempt 1 uses PLAYER_CLIENT, later attempts fall back.
+ * mweb is the only client that reliably accepts PO Tokens from datacenter IPs. */
+const PLAYER_CLIENT = 'mweb';
+const PLAYER_CLIENT_FALLBACK = 'web_safari,tv';
 
 /* Last-resort proxy (Tailscale). Only used by the final fallback attempt —
  * routing every download through it measurably costs throughput.
@@ -500,6 +501,27 @@ const PROXY_ENV = (process.env.X_PLAY_PROXY || '').trim();
 const PROXY_URL = PROXY_ENV.toLowerCase() === 'none'
   ? null
   : (PROXY_ENV || 'http://100.81.205.126:8888');
+
+/* bgutil PO Token provider (yt-dlp plugin `bgutil-ytdlp-pot-provider`) endpoint.
+ * It is a separate extractor, so it needs its own --extractor-args flag. */
+const BGUTIL_URL = (process.env.X_PLAY_BGUTIL_URL || 'http://127.0.0.1:4416').trim();
+
+/* GVS PO Token handed to yt-dlp as `po_token=<client>.gvs+<token>`.
+ * Some clients (mweb, android_vr) only expose formats together with a PO Token,
+ * otherwise they are skipped and the download ends up empty or 403s.
+ * Tokens are minted per client, so only attach it to the client it belongs to. */
+const PO_TOKEN = (process.env.YOUTUBE_PO_TOKEN || '').trim();
+const PO_TOKEN_CLIENT = (process.env.YOUTUBE_PO_TOKEN_CLIENT || 'android_vr').trim();
+
+/* A GVS PO Token is only valid for the client it was minted for, and yt-dlp
+ * splits po_token on commas — so attach it only when a single client is pinned
+ * and that client matches the token, and skip it when no token is set. */
+function buildExtractorArgs(playerClient) {
+  const base = `youtube:player_client=${playerClient}`;
+  const client = String(playerClient).trim();
+  if (!PO_TOKEN || client.includes(',') || client !== PO_TOKEN_CLIENT) return base;
+  return `${base};po_token=${client}.gvs+${PO_TOKEN}`;
+}
 
 async function buildBypassArgs(extra = [], {
   cookies = true,
@@ -524,11 +546,14 @@ async function buildBypassArgs(extra = [], {
     '--geo-bypass',
     '--geo-bypass-country', GEO_COUNTRY,
 
-    /* Pin the YouTube player clients. `tv` is tried first (most reliable from
-     * datacenter IPs, no PO token needed); `default` makes yt-dlp fall back to
-     * its own client list when `tv` cannot serve formats, so we keep automatic
-     * fallback instead of hard-failing on a single client. */
-    '--extractor-args', `youtube:player_client=${playerClient}`,
+    /* Pin the YouTube player client, plus the GVS PO Token when one is set.
+     * `mweb` is the client that accepts PO Tokens from datacenter IPs; the
+     * fallback ladder is handled by runYtdlp(). */
+    '--extractor-args', buildExtractorArgs(playerClient),
+
+    /* The bgutil PO Token provider lives in its own extractor, so it must be a
+     * separate --extractor-args flag; inside the youtube: string it is ignored. */
+    '--extractor-args', `youtubepot-bgutilhttp:base_url=${BGUTIL_URL}`,
   ];
 
   if (proxy) {
@@ -579,6 +604,13 @@ function isMediaForbiddenError(error) {
   return matchesMarkers(error, MEDIA_FORBIDDEN_MARKERS);
 }
 
+/* A client can also offer no usable formats at all (mweb without a working PO
+ * Token provider, or an incomplete signature solve). Another client may still
+ * serve the track, so this is worth one more attempt. */
+function isFormatUnavailableError(error) {
+  return matchesMarkers(error, ['requested format is not available']);
+}
+
 function makeBotCheckError(cause) {
   const error = new Error('YTDLP_BOT_CHECK');
   error.code = 'YTDLP_BOT_CHECK';
@@ -595,8 +627,8 @@ function makeForbiddenError(cause) {
 
 /* Runs yt-dlp and retries with the next strategy when YouTube bot-checks the
  * request or 403s the media URLs.
- * `playerClient` makes one extra attempt first with that client (media
- * downloads try android_vr before falling back to the standard ladder). */
+ * `playerClient` makes one extra attempt first with that client, ahead of the
+ * PLAYER_CLIENT ladder. */
 async function runYtdlp(extra, {
   timeoutMs = TIMEOUT_MS,
   label = 'yt-dlp',
@@ -629,14 +661,26 @@ async function runYtdlp(extra, {
       lastError = error;
 
       const botCheck = isBotCheckError(error);
-      if (!botCheck && !isMediaForbiddenError(error)) throw error;
+      const forbidden = isMediaForbiddenError(error);
+      const formatUnavailable = isFormatUnavailableError(error);
+
+      if (!botCheck && !forbidden && !formatUnavailable) throw error;
       if (index === attempts.length - 1) {
-        throw botCheck ? makeBotCheckError(error) : makeForbiddenError(error);
+        if (botCheck) throw makeBotCheckError(error);
+        if (forbidden) throw makeForbiddenError(error);
+        /* No formats anywhere: let the caller map it (AUDIO_UNAVAILABLE). */
+        throw error;
       }
+
+      const reason = botCheck
+        ? 'YouTube bot check'
+        : forbidden
+          ? 'media 403'
+          : 'no formats';
 
       const next = attempts[index + 1];
       console.warn(
-        `[X PLAY] ${label}: ${botCheck ? 'YouTube bot check' : 'media 403'} (${settings}) — retrying with`,
+        `[X PLAY] ${label}: ${reason} (${settings}) — retrying with`,
         `cookies=${next.cookies} client=${next.playerClient} proxy=${next.proxy || 'none'}`,
       );
     }
@@ -728,9 +772,6 @@ async function downloadAudio(url, outputPath) {
     ], {
       timeoutMs: Math.max(TIMEOUT_MS, 120000),
       label: 'audio',
-      /* Try android_vr first for the media download; if the CDN 403s its URLs
-       * the retry ladder falls through to the tv,default clients. */
-      playerClient: 'android_vr',
     });
   } catch (error) {
     console.error('[X PLAY] Raw yt-dlp failure:', error.stderr || error.message);
