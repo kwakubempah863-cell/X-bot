@@ -105,6 +105,7 @@ import {
 } from './rbac.mjs'
 
 import { huntIfRival } from './bot-hunter.mjs'
+import { handleSoundStickerFollowUp } from './sound-sticker-service.mjs'
 
 const DEFAULT_PREFIX = String(process.env.X_DEFAULT_PREFIX || '*').trim() || '*'
 
@@ -2310,6 +2311,27 @@ export class WhatsAppRuntime {
     if (ban) return
 
     const group = jid.endsWith('@g.us') ? getGroup(this.tenantId, jid) : null
+
+    /* ====================================================================== */
+    /* [X SOUND STICKER] — claim the second half of a .ss flow                 */
+    /* A sound sticker needs two media items, and the second one arrives as a  */
+    /* plain voice note or image with no command text, so it has to be picked  */
+    /* up here — before command parsing drops text-less messages.              */
+    /* ====================================================================== */
+    try {
+      const soundStickerHandled = await handleSoundStickerFollowUp({
+        runtime: this,
+        chatId: jid,
+        userId: sender,
+        message,
+        text,
+        prefix: commandPrefixFor(group)
+      })
+
+      if (soundStickerHandled) return
+    } catch (error) {
+      console.warn('[X SOUND STICKER] follow-up hook failed:', error?.message || error)
+    }
 
     /* ====================================================================== */
     /* [X DM AGENT] — inbound DMs only                                        */

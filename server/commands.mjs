@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process'
 import { PDFDocument } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
-import { randomUUID } from 'node:crypto'
 import { getSystemStats } from './utils/stats.mjs'
 
 import {
@@ -111,7 +110,18 @@ import {
   prepareWAMessageMedia,
   WAProto
 } from '@whiskeysockets/baileys'
-import { toSticker } from './sticker-service.mjs'
+import { addWebpExif, toSticker } from './sticker-service.mjs'
+import {
+  peekSoundStickerSession,
+  clearSoundStickerSession,
+  setSoundStickerSession,
+  prepareSoundStickerVisual,
+  buildDefaultCover,
+  toSoundTrack,
+  sendSoundSticker,
+  AUDIO_MAX_SECONDS,
+  VIDEO_AUDIO_MAX_SECONDS
+} from './sound-sticker-service.mjs'
 
 import { getDevice } from '@whiskeysockets/baileys'
 
@@ -7982,62 +7992,6 @@ export function commandList() {
    STICKER — Convert media to WEBP sticker
    ─────────────────────── */
 
-/* WhatsApp reads the sticker-pack JSON from the EXIF UserComment, so the chunk
- * payload has to carry this TIFF header in front of the JSON — a bare JSON
- * string is not valid EXIF. */
-const EXIF_TIFF_HEADER = Buffer.from([
-  0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
-  0x01, 0x00, 0x41, 0x4a, 0x02, 0x00, 0x01, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00
-])
-
-/* Adds the EXIF pack chunk by splicing it into the container. The encoded
- * frames are never touched, so animation and size stay exactly as ffmpeg
- * produced them. */
-function addWebpExif(webpBuffer, packName = 'Velvet Devil', authorName = 'X-Bot') {
-  const jsonBuffer = Buffer.from(JSON.stringify({
-    'sticker-pack-id': randomUUID(),
-    'sticker-pack-name': packName,
-    'sticker-pack-publisher': authorName,
-    emojis: ['🥀']
-  }), 'utf8')
-
-  const payload = Buffer.concat([EXIF_TIFF_HEADER, jsonBuffer])
-  const size = Buffer.alloc(4)
-  size.writeUInt32LE(payload.length, 0)
-  const pad = payload.length % 2 ? Buffer.from([0]) : Buffer.alloc(0)
-  const exifChunk = Buffer.concat([Buffer.from('EXIF', 'ascii'), size, payload, pad])
-
-  /* Walk the real chunk table: EXIF goes in front of the image/animation chunks
-   * so ANIM keeps preceding the ANMF frames. */
-  let insertPos = 12
-  let vp8xFlagsOffset = -1
-  let offset = 12
-  while (offset + 8 <= webpBuffer.length) {
-    const tag = webpBuffer.subarray(offset, offset + 4).toString('ascii')
-    const chunkSize = webpBuffer.readUInt32LE(offset + 4)
-    if (tag === 'VP8X') vp8xFlagsOffset = offset + 8
-    if (tag === 'ANIM' || tag === 'ANMF' || tag === 'VP8 ' || tag === 'VP8L') {
-      insertPos = offset
-      break
-    }
-    offset += 8 + chunkSize + (chunkSize % 2)
-  }
-
-  const out = Buffer.concat([
-    webpBuffer.subarray(0, insertPos),
-    exifChunk,
-    webpBuffer.subarray(insertPos)
-  ])
-
-  /* Advertise the chunk in VP8X, otherwise strict demuxers skip it. */
-  if (vp8xFlagsOffset > 0) out[vp8xFlagsOffset] |= 0x08
-
-  out.writeUInt32LE(out.length - 8, 4)
-  return out
-}
-
 /* Sends a sticker with `isAnimated` set on the proto. Baileys' sendMessage
  * shortcut builds the StickerMessage without that flag, which leaves clients
  * without any hint that the WebP is animated. Falls back to sendMessage if the
@@ -8160,6 +8114,207 @@ register(
   },
   handleSticker
 )
+
+/* ───────────────────────
+   SOUND STICKER — sticker that plays sound (Message.134)
+   ─────────────────────── */
+
+const SOUND_STICKER_USAGE = [
+  '╬───「 🎵 SOUND STICKER 」───╬',
+  '│ Stickers that play sound.',
+  '│',
+  '│ • Reply to a video/GIF with .ss — the sound comes from the video',
+  '│ • Reply to an image/sticker with .ss — then send the voice note',
+  '│ • Reply to a voice note/audio with .ss — then send the visual',
+  '│   (or .ss cover for the Velvet Devil cover)',
+  '│',
+  '│ .ss cancel — drop a half-finished sticker',
+  '╬──────────────────────╬'
+].join('\n')
+
+const SOUND_STICKER_WAITING_FOR_AUDIO = [
+  '╬───「 🎵 SOUND STICKER 」───╬',
+  '│ Visual locked in.',
+  '│ Now send the voice note or audio that should play with it.',
+  '│ 2 minute window — .ss cancel to drop it.',
+  '╬──────────────────────╬'
+].join('\n')
+
+const SOUND_STICKER_WAITING_FOR_VISUAL = [
+  '╬───「 🎵 SOUND STICKER 」───╬',
+  '│ Sound locked in.',
+  '│ Now send the image or sticker that should wear it,',
+  '│ or send .ss cover to use the Velvet Devil cover.',
+  '│ 2 minute window — .ss cancel to drop it.',
+  '╬──────────────────────╬'
+].join('\n')
+
+const SOUND_VISUAL_KEYS = ['imageMessage', 'videoMessage', 'stickerMessage']
+const SOUND_AUDIO_KEYS = ['audioMessage']
+
+async function dropSoundStickerCommand(runtime, chatId, message) {
+  if (!chatId || !message?.key?.id) return
+
+  try {
+    await runtime.sock.sendMessage(chatId, { delete: message.key })
+  } catch (error) {
+    /* The sticker is already out; deleting the command is a nice-to-have. */
+    console.warn('[X SOUND STICKER] could not delete command message:', error?.message || error)
+  }
+}
+
+function soundStickerFailure(error) {
+  if (error?.code === 'FFMPEG_MISSING') {
+    return '❌ Sound stickers need FFmpeg, and it is not installed.'
+  }
+
+  return `❌ ${error?.message || 'Could not build that sound sticker.'}`
+}
+
+const handleSoundSticker = async (ctx, args) => {
+  const { runtime, message } = ctx
+  const chatId = message?.key?.remoteJid
+  const userId = message?.key?.participant || chatId
+
+  if (!chatId || !message) return SOUND_STICKER_USAGE
+
+  const sub = String(args?.[0] || '').toLowerCase()
+
+  if (['cancel', 'stop', 'abort', 'off'].includes(sub)) {
+    const cleared = clearSoundStickerSession(chatId, userId)
+    return cleared
+      ? '🩸 Sound sticker cancelled.'
+      : '🩸 Nothing in progress. Reply to media with .ss to start one.'
+  }
+
+  /* `.ss cover` finishes a pending sound with the generated cover art. */
+  if (['cover', 'default', 'now'].includes(sub)) {
+    const pending = peekSoundStickerSession(chatId, userId)
+
+    if (!pending?.track) {
+      return '🩸 No sound waiting. Reply to a voice note with .ss first.'
+    }
+
+    clearSoundStickerSession(chatId, userId)
+
+    try {
+      const visual = await buildDefaultCover({ seconds: pending.track.seconds })
+
+      await sendSoundSticker(runtime, chatId, {
+        sticker: visual.buffer,
+        audio: pending.track.buffer,
+        isAnimated: visual.isAnimated,
+        audioSeconds: pending.track.seconds,
+        quoted: message
+      })
+
+      await dropSoundStickerCommand(runtime, chatId, message)
+      return null
+    } catch (error) {
+      console.warn('[X SOUND STICKER] cover send failed:', error?.message || error)
+      return soundStickerFailure(error)
+    }
+  }
+
+  const commandContent = normalizeMessageContent(message?.message) || message?.message || {}
+  const replyContextInfo = message?.message?.extendedTextMessage?.contextInfo || null
+  const quotedId = replyContextInfo?.stanzaId
+  const cachedQuotedMessage = quotedId
+    ? runtime.getStoredMessage?.(chatId, quotedId)
+    : null
+  const quotedContent =
+    normalizeMessageContent(cachedQuotedMessage?.message) ||
+    cachedQuotedMessage?.message ||
+    {}
+
+  const attachedVisual = SOUND_VISUAL_KEYS.find((key) => commandContent[key])
+  const attachedAudio = SOUND_AUDIO_KEYS.find((key) => commandContent[key])
+  const quotedVisual = SOUND_VISUAL_KEYS.find((key) => quotedContent[key])
+  const quotedAudio = SOUND_AUDIO_KEYS.find((key) => quotedContent[key])
+
+  const useQuoted =
+    !attachedVisual && !attachedAudio && Boolean(quotedVisual || quotedAudio)
+
+  const mediaSourceMessage = useQuoted ? cachedQuotedMessage : message
+  const mediaContent = useQuoted ? quotedContent : commandContent
+  const visualKey = useQuoted ? quotedVisual : attachedVisual
+  const audioKey = useQuoted ? quotedAudio : attachedAudio
+
+  if (!visualKey && !audioKey) return SOUND_STICKER_USAGE
+  if (!mediaSourceMessage) {
+    return '❌ I could not reach that media. Reply to it again.'
+  }
+
+  let mediaBuffer
+
+  try {
+    mediaBuffer = await downloadMediaMessage(mediaSourceMessage, 'buffer', {})
+  } catch (error) {
+    console.warn('[X SOUND STICKER] media download failed:', error?.message || error)
+    return '❌ Could not download that media. Try replying to it again.'
+  }
+
+  try {
+    /* Video / GIF: sticker and sound both come from the clip. */
+    if (visualKey === 'videoMessage') {
+      const visual = await prepareSoundStickerVisual(mediaBuffer, { animated: true })
+      const track = await toSoundTrack(mediaBuffer, {
+        maxSeconds: VIDEO_AUDIO_MAX_SECONDS
+      })
+
+      await sendSoundSticker(runtime, chatId, {
+        sticker: visual.buffer,
+        audio: track.buffer,
+        isAnimated: visual.isAnimated,
+        audioSeconds: track.seconds,
+        quoted: message
+      })
+
+      await dropSoundStickerCommand(runtime, chatId, message)
+      return null
+    }
+
+    /* Image or sticker: hold it and wait for the sound. */
+    if (visualKey) {
+      const visual = await prepareSoundStickerVisual(mediaBuffer, {
+        animated: mediaContent?.[visualKey]?.isAnimated === true
+      })
+
+      setSoundStickerSession(chatId, userId, {
+        awaiting: 'audio',
+        sticker: visual,
+        track: null
+      })
+
+      return SOUND_STICKER_WAITING_FOR_AUDIO
+    }
+
+    /* Audio on its own: hold it and wait for the visual. */
+    const track = await toSoundTrack(mediaBuffer, { maxSeconds: AUDIO_MAX_SECONDS })
+
+    setSoundStickerSession(chatId, userId, {
+      awaiting: 'visual',
+      sticker: null,
+      track
+    })
+
+    return SOUND_STICKER_WAITING_FOR_VISUAL
+  } catch (error) {
+    console.warn('[X SOUND STICKER] command failed:', error?.message || error)
+    return soundStickerFailure(error)
+  }
+}
+
+register(
+  'ss',
+  {
+    category: 'media',
+    description: '🎵 Turn media into a WhatsApp sound sticker (sticker + audio)',
+    usage: '.ss (reply to video/gif/image/audio) | .ss cover | .ss cancel'
+  },
+  handleSoundSticker
+)
+
 
 /* ───────────────────────
    STATUS — Post media/text as WhatsApp Status (auto-deletes command)
@@ -8301,8 +8456,7 @@ register(
   {
     category: 'media',
     description: '📲 Post media or text as a WhatsApp Status (auto-deletes command)',
-    usage: '.setstatus <text> | .setstatus (attach media) | .setstatus (reply to media)',
-    aliases: ['ss']
+    usage: '.setstatus <text> | .setstatus (attach media) | .setstatus (reply to media)'
   },
   handleSetStatus
 )

@@ -51,7 +51,7 @@ Commands use `*` by default. Change the prefix with `X_DEFAULT_PREFIX`. Start wi
 | Economy and VICE | `*balance`, `*daily`, `*work`, `*pay`, `*bank`, `*career`, `*grind`, `*crew`, `*war`, `*mission` | Use the economy and role-playing systems. |
 | Games | `*games`, `*coinflip`, `*dice`, `*rps`, `*tictactoe`, `*connect4`, `*quiz`, `*wordle`, `*hangman` | Play in the group and record results. |
 | Anime and manga | `*anime`, `*animequote`, `*manga` | Search anime/manga and retrieve related content. |
-| Media | `*play`, `*lyrics`, `*movie`, `*gif`, `*animal` | Find or share supported media. |
+| Media | `*play`, `*lyrics`, `*movie`, `*gif`, `*animal`, `*sticker`, `*ss` | Find or share supported media, make stickers, and make sound stickers (sticker plus audio). |
 | AI and utilities | `*ai`, `*ask`, `*imagine`, `*say`, `*face`, `*avatar`, `*qr` | AI, creative, and utility commands. |
 | Actions | `*actions`, `*gifs`, `*shadow` and action names | Discover and use animated actions. |
 | Owner | `*setpublic`, `*setprivate`, `*warmode`, `*cmdimg`, `*ban`, `*unban`, `*banlist` | Manage bot-wide behavior and assets. |
