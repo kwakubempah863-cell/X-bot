@@ -162,15 +162,16 @@ async function playEntry(entry) {
     return;
   }
 
-  /* ---- 2. Cache miss — download, convert, promote into the cache ---- */
+  /* ---- 2. Cache miss — download audio only, convert, promote into cache ---- */
   const jobId = `${Date.now()}_play_${sanitize(title || 'audio')}`;
-  const outputPath = path.join(TMP_ROOT, `${jobId}.mp4`);
+  const downloadTemplate = path.join(TMP_ROOT, `${jobId}_audio.%(ext)s`);
   const coverPath = path.join(TMP_ROOT, `${jobId}_cover.jpg`);
 
+  /* Audio-only selector: the video stream is roughly 30x larger (120 MB vs
+   * 4 MB for a 4 minute track) and is discarded right after conversion. */
   await runYtdlp([
-    '-f', 'bestvideo*+bestaudio/best',
-    '--merge-output-format', 'mp4',
-    '-o', outputPath,
+    '-f', 'bestaudio/best',
+    '-o', downloadTemplate,
     '--', url
   ], { timeoutMs: Math.max(TIMEOUT_MS, 300000), label: 'play' });
 
@@ -178,7 +179,15 @@ async function playEntry(entry) {
     await downloadThumbnail(thumbnail, coverPath);
   }
 
-  const info = await fsp.stat(outputPath);
+  const downloadedFile = (await fsp.readdir(TMP_ROOT)).find(
+    (file) => file.startsWith(`${jobId}_audio.`)
+      && !file.endsWith('.part')
+      && !file.endsWith('.ytdl'),
+  );
+  if (!downloadedFile) throw new Error('AUDIO_UNAVAILABLE');
+
+  const downloadedPath = path.join(TMP_ROOT, downloadedFile);
+  const info = await fsp.stat(downloadedPath);
   if (info.size === 0) throw new Error('EMPTY_OUTPUT');
 
   /* convertToMp3 always emits Ogg/Opus (see .format('ogg') inside convertToMp3),
@@ -186,14 +195,14 @@ async function playEntry(entry) {
   const tempOgg = path.join(TMP_ROOT, `${jobId}_play.ogg`);
 
   await convertToMp3(
-    outputPath,
+    downloadedPath,
     tempOgg,
     trackDuration,
     existsSync(coverPath) ? coverPath : null
   );
 
-  /* The merged video and the cover image have been consumed — drop them. */
-  await fsp.unlink(outputPath).catch(() => {});
+  /* The downloaded audio and the cover image have been consumed — drop them. */
+  await fsp.unlink(downloadedPath).catch(() => {});
   await fsp.unlink(coverPath).catch(() => {});
 
   /* ---- 3. Promote the finished track into the cache, then play it ---- */
@@ -484,15 +493,23 @@ function runProcess(
 const PLAYER_CLIENT = 'tv,default';
 const PLAYER_CLIENT_FALLBACK = 'android_vr,tv';
 
+/* Last-resort proxy (Tailscale). Only used by the final fallback attempt —
+ * routing every download through it measurably costs throughput.
+ * X_PLAY_PROXY=none disables the proxy entirely; any other value replaces it. */
+const PROXY_ENV = (process.env.X_PLAY_PROXY || '').trim();
+const PROXY_URL = PROXY_ENV.toLowerCase() === 'none'
+  ? null
+  : (PROXY_ENV || 'http://100.81.205.126:8888');
+
 async function buildBypassArgs(extra = [], {
   cookies = true,
   playerClient = PLAYER_CLIENT,
+  proxy = null,
 } = {}) {
   const args = [
     '--no-warnings',
     '--no-playlist',
     '--ignore-config',
-    '--proxy', 'http://100.81.205.126:8888',
     '--no-check-certificates',
 
     /* Retries — survive throttling and transient blocks */
@@ -513,6 +530,10 @@ async function buildBypassArgs(extra = [], {
      * fallback instead of hard-failing on a single client. */
     '--extractor-args', `youtube:player_client=${playerClient}`,
   ];
+
+  if (proxy) {
+    args.push('--proxy', proxy);
+  }
 
   /* Pass cookies whenever cookies.txt is available. Stale cookies are the most
    * common cause of "The page needs to be reloaded", so the fallback attempts
@@ -551,10 +572,12 @@ function makeBotCheckError(cause) {
 /* Runs yt-dlp and, when YouTube bot-checks the request, retries without cookies
  * and then with a token-free client before giving up. */
 async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}) {
+  /* Direct first (fast path); the proxy is the last resort because routing
+   * downloads through it costs ~3.5x throughput (measured). */
   const attempts = [
-    { cookies: true, playerClient: PLAYER_CLIENT },
-    { cookies: false, playerClient: PLAYER_CLIENT },
-    { cookies: false, playerClient: PLAYER_CLIENT_FALLBACK },
+    { cookies: true, playerClient: PLAYER_CLIENT, proxy: null },
+    { cookies: false, playerClient: PLAYER_CLIENT, proxy: null },
+    { cookies: false, playerClient: PLAYER_CLIENT_FALLBACK, proxy: PROXY_URL },
   ];
 
   let lastError = null;
@@ -562,7 +585,9 @@ async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}
   for (let index = 0; index < attempts.length; index += 1) {
     const attempt = attempts[index];
     const args = await buildBypassArgs(extra, attempt);
-    const settings = `cookies=${attempt.cookies} client=${attempt.playerClient}`;
+    const settings =
+      `cookies=${attempt.cookies} client=${attempt.playerClient}` +
+      ` proxy=${attempt.proxy || 'none'}`;
 
     try {
       console.log(`[X PLAY] Executing (${label}, ${settings}):`, YTDLP_BIN, args.join(' '));
@@ -576,7 +601,7 @@ async function runYtdlp(extra, { timeoutMs = TIMEOUT_MS, label = 'yt-dlp' } = {}
       const next = attempts[index + 1];
       console.warn(
         `[X PLAY] ${label}: YouTube bot check (${settings}) — retrying with`,
-        `cookies=${next.cookies} client=${next.playerClient}`,
+        `cookies=${next.cookies} client=${next.playerClient} proxy=${next.proxy || 'none'}`,
       );
     }
   }
@@ -655,7 +680,7 @@ async function getMetadata(url) {
 async function downloadAudio(url, outputPath) {
   try {
     await runYtdlp([
-      '-f', 'bestvideo*+bestaudio/best',
+      '-f', 'bestaudio/best',
       '--extract-audio',
       '--audio-format', 'mp3',
       '--audio-quality', '128K',
