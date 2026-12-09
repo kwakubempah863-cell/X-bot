@@ -303,9 +303,6 @@ test('the default envelope carries no additionalAttributes', async () => {
   assert.equal(Object.hasOwn(captured[0].options, 'additionalAttributes'), false)
 })
 
-test('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {
-  const runtime = fakeRuntime([])
-
 /* ---- hybrid payload (X_SS_HYBRID=1) ------------------------------------- */
 
 async function withHybrid(value, run) {
@@ -399,6 +396,8 @@ test('sendSoundSticker honours X_SS_HYBRID', async () => {
   assert.equal(Object.hasOwn(plain[0].message, 'stickerMessage'), false)
 })
 
+test('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {
+  const runtime = fakeRuntime([])
 
   await assert.rejects(
     () => sendSoundSticker(runtime, '123@g.us', {
