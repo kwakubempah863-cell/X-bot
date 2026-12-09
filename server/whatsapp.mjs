@@ -92,7 +92,7 @@ import {
 } from './templates.mjs'
 
 import { executeCommand } from './commands.mjs'
-import { handleMangaSelection } from './commands.mjs'
+import { handleMangaReply } from './commands.mjs'
 import { answerWithConfiguredProvider } from './ai-context.mjs'
 import { eventCard, commandCard } from './graphics.mjs'
 
@@ -2352,6 +2352,34 @@ export class WhatsAppRuntime {
     }
 
     /* ====================================================================== */
+    /* [X MANGA] — reply correlated to a live chapter prompt                   */
+    /* A pick is a bare "5" / "1-10" reply. It only counts when it quotes the   */
+    /* prompt message we stored, so unrelated numbers are ignored.             */
+    /* ====================================================================== */
+    try {
+      const mangaReply = await handleMangaReply({
+        runtime: this,
+        group,
+        sender,
+        message
+      })
+
+      if (mangaReply) {
+        if (mangaReply.text) {
+          await this.safeSendMessage(
+            jid,
+            { text: mangaReply.text },
+            { label: 'manga selection', quoted: message }
+          )
+        }
+
+        return
+      }
+    } catch (error) {
+      console.warn('[X MANGA] reply hook failed:', error?.message || error)
+    }
+
+    /* ====================================================================== */
     /* [X DM AGENT] — inbound DMs only                                        */
     /* ====================================================================== */
 
@@ -2872,31 +2900,9 @@ export class WhatsAppRuntime {
     this.reactTo(jid, message.key, ackEmoji).catch(() => {})
 
     try {
-      const rawInput = args.join(' ').trim().toLowerCase()
-
-      const isMangaSelection =
-        /^ch\s+\d+(\s*-\s*\d+)?$/i.test(rawInput) ||
-        rawInput === 'cancel'
-
-      if (isMangaSelection) {
-        const selectionResult = await handleMangaSelection({
-          runtime: this,
-          group,
-          sender,
-          args
-        })
-
-        if (selectionResult !== null) {
-          if (selectionResult) {
-            await this.safeSendMessage(
-              group.group_id,
-              { text: selectionResult },
-              { label: 'manga selection' }
-            )
-          }
-          return
-        }
-      }
+      /* Chapter picks are correlated replies, handled before command parsing
+       * (see the [X MANGA] hook in handleMessage), so nothing is intercepted
+       * here. `.manga cancel` still routes through the command itself. */
 
       try {
         logTenantActivity(

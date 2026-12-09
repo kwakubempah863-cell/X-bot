@@ -720,3 +720,525 @@ export async function songSearch(query) {
     return null
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Suwayomi (Weeb Central) — search, chapters and page images                 */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Suwayomi runs on the same host as the bot and serves the Weeb Central source.
+ *
+ * Verified against the running instance (and relied on below):
+ *   - POST to the GraphQL endpoint answers `{ __typename }`
+ *   - mangas(filter, first) -> MangaNodeList, chapters(condition, first) -> ChapterNodeList
+ *   - fetchChapterPages(input: { chapterId }) returns pageCount
+ *   - page images are served from
+ *       /api/v1/manga/<mangaId>/chapter/<chapterNumber>/page/<index>
+ *     as image/jpeg with a valid JPEG signature
+ *
+ * Only SUWAYOMI_URL is configurable. The source id and the query documents are
+ * the verified ones, and they are intentionally not overridable: a bad env
+ * value must not be able to silently replace a working query.
+ */
+
+const SUWAYOMI_DEFAULT_URL = 'http://127.0.0.1:4567'
+const SUWAYOMI_ENDPOINT_CANDIDATES = ['/api/graphql', '/graphql']
+
+/* Verified Weeb Central source id. Kept as a string: 2131019126180322627 is
+ * larger than Number.MAX_SAFE_INTEGER, so Number() would corrupt it. */
+const WEEB_CENTRAL_SOURCE_ID = '2131019126180322627'
+
+const SUWAYOMI_REQUEST_TIMEOUT_MS = 15000
+const SUWAYOMI_MAX_JSON_BYTES = 4 * 1024 * 1024
+const SUWAYOMI_PAGE_TIMEOUT_MS = 20000
+const SUWAYOMI_MAX_PAGE_BYTES = 12 * 1024 * 1024
+const SUWAYOMI_MAX_TOTAL_BYTES = 320 * 1024 * 1024
+const SUWAYOMI_MAX_PAGES = 1500
+const SUWAYOMI_MAX_CHAPTERS = 50
+const SUWAYOMI_PAGE_CONCURRENCY = 4
+
+/* Conservative, documented budgets. Exported so callers and tests share them. */
+export const SUWAYOMI_LIMITS = Object.freeze({
+  requestTimeoutMs: SUWAYOMI_REQUEST_TIMEOUT_MS,
+  pageTimeoutMs: SUWAYOMI_PAGE_TIMEOUT_MS,
+  maxPageBytes: SUWAYOMI_MAX_PAGE_BYTES,
+  maxTotalBytes: SUWAYOMI_MAX_TOTAL_BYTES,
+  maxPages: SUWAYOMI_MAX_PAGES,
+  maxChapters: SUWAYOMI_MAX_CHAPTERS,
+  pageConcurrency: SUWAYOMI_PAGE_CONCURRENCY
+})
+
+export class SuwayomiError extends Error {
+  constructor(code, message, details = null) {
+    super(message)
+    this.name = 'SuwayomiError'
+    this.code = code
+    if (details) this.details = details
+  }
+}
+
+function suwayomiBase() {
+  return String(process.env.SUWAYOMI_URL || SUWAYOMI_DEFAULT_URL).replace(/\/+$/, '')
+}
+
+/* String comparison only - a numeric compare would lose precision on this id. */
+function isWeebCentralSource(sourceId) {
+  return sourceId !== undefined && sourceId !== null &&
+    String(sourceId).trim() === WEEB_CENTRAL_SOURCE_ID
+}
+
+/* Reads a body with a hard byte ceiling, so a huge or endless response cannot
+ * exhaust memory. */
+async function readBoundedBody(response, maxBytes) {
+  const declared = Number(response.headers.get('content-length'))
+
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new SuwayomiError('TOO_LARGE', 'Suwayomi response exceeded the size limit')
+  }
+
+  if (!response.body?.getReader) {
+    const buffer = Buffer.from(await response.arrayBuffer())
+
+    if (buffer.length > maxBytes) {
+      throw new SuwayomiError('TOO_LARGE', 'Suwayomi response exceeded the size limit')
+    }
+
+    return buffer
+  }
+
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      total += value.byteLength
+
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new SuwayomiError('TOO_LARGE', 'Suwayomi response exceeded the size limit')
+      }
+
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+
+  return Buffer.concat(chunks)
+}
+
+let suwayomiEndpointCache = null
+
+/* The GraphQL path is not part of the verified contract, so probe the usual
+ * candidates once and remember which one answers a __typename query. */
+async function resolveSuwayomiEndpoint() {
+  if (suwayomiEndpointCache) return suwayomiEndpointCache
+
+  const base = suwayomiBase()
+
+  for (const path of SUWAYOMI_ENDPOINT_CANDIDATES) {
+    const url = `${base}${path}`
+
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ query: 'query { __typename }' }),
+        signal: AbortSignal.timeout(SUWAYOMI_REQUEST_TIMEOUT_MS)
+      })
+
+      if (!response.ok) continue
+
+      const payload = await response.json().catch(() => null)
+
+      if (payload?.data?.__typename) {
+        suwayomiEndpointCache = url
+        return url
+      }
+    } catch {
+      /* try the next candidate */
+    }
+  }
+
+  throw new SuwayomiError(
+    'UNREACHABLE',
+    `Could not reach Suwayomi at ${base}. Is the container running and SUWAYOMI_URL correct?`
+  )
+}
+
+async function suwayomiGraphql(document, variables = {}) {
+  if (!document || typeof document !== 'string') {
+    throw new SuwayomiError('BAD_QUERY', 'Suwayomi query document is missing')
+  }
+
+  const url = await resolveSuwayomiEndpoint()
+  let response
+
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ query: document, variables }),
+      signal: AbortSignal.timeout(SUWAYOMI_REQUEST_TIMEOUT_MS)
+    })
+  } catch (error) {
+    throw new SuwayomiError('UNREACHABLE', 'Suwayomi did not respond in time', error?.message || null)
+  }
+
+  if (!response.ok) {
+    throw new SuwayomiError('HTTP_ERROR', `Suwayomi returned ${response.status}`)
+  }
+
+  const raw = await readBoundedBody(response, SUWAYOMI_MAX_JSON_BYTES)
+  let payload
+
+  try {
+    payload = JSON.parse(raw.toString('utf8'))
+  } catch {
+    throw new SuwayomiError('INVALID_JSON', 'Suwayomi returned malformed JSON')
+  }
+
+  if (Array.isArray(payload?.errors) && payload.errors.length) {
+    const first = payload.errors[0]
+    throw new SuwayomiError(
+      'GRAPHQL_ERROR',
+      `Suwayomi rejected the query: ${String(first?.message || 'unknown error').slice(0, 200)}`,
+      payload.errors.slice(0, 3)
+    )
+  }
+
+  if (!payload || typeof payload !== 'object' || !payload.data) {
+    throw new SuwayomiError('EMPTY_RESPONSE', 'Suwayomi returned no data')
+  }
+
+  return payload.data
+}
+
+/* Test/ops hook: forget the probed GraphQL endpoint. */
+export function suwayomiResetCaches() {
+  suwayomiEndpointCache = null
+}
+
+/* ---- verified queries ---------------------------------------------------- */
+
+/*
+ * Verified live schema:
+ *   mangas(condition, filter, order, before, after, first, last, offset): MangaNodeList!
+ *   chapters(condition, filter, order, before, after, first, last, offset): ChapterNodeList!
+ *   MangaFilterInput.title  : StringFilterInput  (includesInsensitive verified)
+ *   MangaFilterInput.sourceId: LongFilterInput   (equalTo verified)
+ *   ChapterConditionInput.mangaId: Int
+ *
+ * fetchChapterPages is a MUTATION whose payload is { chapter, pages } - there is
+ * no top-level pageCount. Page URLs come from `pages` verbatim; they are never
+ * built from a chapter number (chapter 392.5 lives under /chapter/393/).
+ */
+
+const MANGA_FIELDS = 'id title description thumbnailUrl author artist status genre sourceId'
+const CHAPTER_FIELDS = 'id mangaId chapterNumber name pageCount'
+
+const SEARCH_QUERY = `
+  query ($title: String!, $sourceId: LongString!, $limit: Int!) {
+    mangas(
+      filter: {
+        title: { includesInsensitive: $title }
+        sourceId: { equalTo: $sourceId }
+      }
+      first: $limit
+    ) {
+      nodes { ${MANGA_FIELDS} }
+    }
+  }
+`
+
+const CHAPTERS_QUERY = `
+  query ($mangaId: Int!) {
+    chapters(condition: { mangaId: $mangaId }, first: 2000) {
+      nodes { ${CHAPTER_FIELDS} }
+    }
+  }
+`
+
+const FETCH_CHAPTER_PAGES_MUTATION = `
+  mutation ($chapterId: Int!) {
+    fetchChapterPages(input: { chapterId: $chapterId }) {
+      chapter { id chapterNumber pageCount }
+      pages
+    }
+  }
+`
+
+/* MangaNodeList / ChapterNodeList are connection shaped. A bare list is
+ * tolerated, anything else is a broken response rather than silently empty. */
+function rowsFromPayload(payload, field) {
+  const value = payload?.[field]
+
+  if (Array.isArray(value)) return value
+  if (Array.isArray(value?.nodes)) return value.nodes
+  if (Array.isArray(value?.edges)) {
+    return value.edges.map((edge) => edge?.node).filter(Boolean)
+  }
+
+  throw new SuwayomiError('INVALID_RESPONSE', `Suwayomi did not return a ${field} list`)
+}
+
+function toNumber(value) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function absoluteCover(cover) {
+  if (!cover) return null
+
+  try {
+    return new URL(String(cover), `${suwayomiBase()}/`).toString()
+  } catch {
+    return null
+  }
+}
+
+function stripHtml(value) {
+  return String(value || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/* Verified MangaType -> the shape the bot already uses (thumbnailUrl becomes
+ * cover, sourceId stays a string). */
+function normalizeMangaRow(row) {
+  const title = String(row?.title || '').trim()
+  const genre = Array.isArray(row?.genre)
+    ? row.genre.map(String)
+    : row?.genre
+      ? [String(row.genre)]
+      : []
+
+  return {
+    id: row?.id === undefined || row?.id === null ? null : String(row.id),
+    title: title || 'Unknown title',
+    description: stripHtml(row?.description).slice(0, 600),
+    cover: absoluteCover(row?.thumbnailUrl),
+    author: row?.author || null,
+    artist: row?.artist || null,
+    status: row?.status || null,
+    genre,
+    sourceId: row?.sourceId === undefined || row?.sourceId === null
+      ? null
+      : String(row.sourceId),
+    source: 'weebcentral'
+  }
+}
+
+/* Searches Weeb Central through Suwayomi with server-side source filtering. */
+export async function suwayomiSearch(query, { limit = 5 } = {}) {
+  const title = String(query || '').trim()
+
+  if (!title) throw new SuwayomiError('BAD_QUERY', 'A manga title is required.')
+
+  const wanted = Math.max(1, Math.min(10, Math.floor(Number(limit) || 5)))
+
+  const data = await suwayomiGraphql(SEARCH_QUERY, {
+    title,
+    sourceId: WEEB_CENTRAL_SOURCE_ID,
+    limit: wanted
+  })
+
+  const rows = rowsFromPayload(data, 'mangas')
+
+  /* The filter is server side, but every returned id is still validated so a
+   * misconfigured filter can never surface another source's manga. */
+  const own = rows.filter((row) => isWeebCentralSource(row?.sourceId))
+
+  if (own.length < rows.length) {
+    console.log(
+      `[X MANGA] ignored ${rows.length - own.length} result(s) from other sources`
+    )
+  }
+
+  return own.slice(0, wanted).map(normalizeMangaRow).filter((row) => row.id)
+}
+
+/* Chapters for one manga, ascending by chapter number, one row per number.
+ * `pageCount` is passed through untouched: the live server stores -1 for
+ * chapters that have not been fetched yet, and -1 must not read as "no pages". */
+export async function suwayomiChapters(mangaId) {
+  const id = toNumber(mangaId)
+
+  if (!id) throw new SuwayomiError('BAD_MANGA', 'A valid manga id is required.')
+
+  const data = await suwayomiGraphql(CHAPTERS_QUERY, { mangaId: id })
+  const rows = rowsFromPayload(data, 'chapters')
+  const seen = new Set()
+
+  return rows
+    .map((row) => {
+      const number = toNumber(row?.chapterNumber)
+
+      return {
+        id: row?.id === undefined || row?.id === null ? null : String(row.id),
+        mangaId: row?.mangaId === undefined || row?.mangaId === null
+          ? String(id)
+          : String(row.mangaId),
+        number: number === null ? null : String(row.chapterNumber).trim(),
+        title: row?.name ? String(row.name) : null,
+        pageCount: row?.pageCount === undefined || row?.pageCount === null
+          ? null
+          : toNumber(row.pageCount)
+      }
+    })
+    .filter((chapter) => {
+      if (!chapter.id || !chapter.number) return false
+      if (!Number.isFinite(Number(chapter.number))) return false
+      if (seen.has(chapter.number)) return false
+      seen.add(chapter.number)
+      return true
+    })
+    .sort((left, right) => Number(left.number) - Number(right.number))
+}
+
+
+/* ---- pages --------------------------------------------------------------- */
+
+/* Resolves a page URL returned by the mutation against the configured base and
+ * enforces the security rules: same origin, http(s), no credentials, /api path.
+ * Page paths are never synthesised from a chapter number. */
+export function resolveSuwayomiPageUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new SuwayomiError('BAD_PAGE', 'Suwayomi returned an empty page URL.')
+  }
+
+  const base = new URL(`${suwayomiBase()}/`)
+  let url
+
+  try {
+    url = new URL(raw.trim(), base)
+  } catch {
+    throw new SuwayomiError('BAD_PAGE', 'Suwayomi returned a page URL that could not be parsed.')
+  }
+
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new SuwayomiError('BAD_PAGE', `Refusing page URL with protocol ${url.protocol}.`)
+  }
+
+  if (url.protocol !== base.protocol || url.host !== base.host) {
+    throw new SuwayomiError('BAD_PAGE', 'Refusing a page URL that is not served by Suwayomi.')
+  }
+
+  if (url.username || url.password) {
+    throw new SuwayomiError('BAD_PAGE', 'Refusing a page URL that carries credentials.')
+  }
+
+  if (!url.pathname.startsWith('/api/')) {
+    throw new SuwayomiError('BAD_PAGE', 'Refusing a page URL outside the Suwayomi API.')
+  }
+
+  return url.toString()
+}
+
+/* Runs the verified fetchChapterPages mutation and returns the page URLs it
+ * hands back. A mutation failure is a hard error: no generated substitutes. */
+export async function suwayomiChapterPages(chapter) {
+  const chapterId = toNumber(chapter?.id)
+
+  if (chapterId === null || !Number.isInteger(chapterId) || chapterId < 1) {
+    throw new SuwayomiError('BAD_CHAPTER', 'This chapter has no usable Suwayomi id.')
+  }
+
+  const data = await suwayomiGraphql(FETCH_CHAPTER_PAGES_MUTATION, {
+    chapterId: Math.trunc(chapterId)
+  })
+
+  const payload = data?.fetchChapterPages
+
+  if (!payload || typeof payload !== 'object') {
+    throw new SuwayomiError('INVALID_RESPONSE', 'Suwayomi returned no fetchChapterPages payload.')
+  }
+
+  const pageCount = toNumber(payload?.chapter?.pageCount)
+
+  if (pageCount === null || !Number.isInteger(pageCount) || pageCount < 1) {
+    throw new SuwayomiError('NO_PAGES', 'This chapter has no readable pages.')
+  }
+
+  if (pageCount > SUWAYOMI_MAX_PAGES) {
+    throw new SuwayomiError(
+      'TOO_LARGE',
+      `This chapter has ${pageCount} pages, above the ${SUWAYOMI_MAX_PAGES} page limit.`
+    )
+  }
+
+  const pages = payload?.pages
+
+  if (!Array.isArray(pages) || !pages.length) {
+    throw new SuwayomiError('NO_PAGES', 'This chapter returned no page URLs.')
+  }
+
+  if (!pages.every((page) => typeof page === 'string' && page.trim())) {
+    throw new SuwayomiError('INVALID_RESPONSE', 'Suwayomi returned a malformed page list.')
+  }
+
+  if (pages.length !== pageCount) {
+    throw new SuwayomiError(
+      'INVALID_RESPONSE',
+      `Suwayomi returned ${pages.length} page URLs but reported ${pageCount} pages.`
+    )
+  }
+
+  return pages.map((page) => resolveSuwayomiPageUrl(page))
+}
+
+/* JPEG or PNG, by signature. Used to reject HTML error pages and empty bodies. */
+export function imageFormatOf(buffer) {
+  if (!buffer || buffer.length < 4) return null
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'jpeg'
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'png'
+  return null
+}
+
+/* Downloads one page with a host allow-list, timeout, size ceiling and an
+ * image signature check, so a wrong response can never reach the PDF. */
+export async function suwayomiFetchPage(url) {
+  const safeUrl = resolveSuwayomiPageUrl(url)
+  let response
+
+  try {
+    response = await fetch(safeUrl, {
+      headers: { accept: 'image/*' },
+      signal: AbortSignal.timeout(SUWAYOMI_PAGE_TIMEOUT_MS)
+    })
+  } catch (error) {
+    throw new SuwayomiError(
+      'PAGE_TIMEOUT',
+      'Timed out while downloading a page image.',
+      error?.message || null
+    )
+  }
+
+  if (!response.ok) {
+    throw new SuwayomiError('PAGE_HTTP', `Page request returned ${response.status}`)
+  }
+
+  const contentType = String(response.headers.get('content-type') || '').toLowerCase()
+
+  if (!contentType.startsWith('image/')) {
+    throw new SuwayomiError(
+      'PAGE_CONTENT_TYPE',
+      `Page did not return an image (got ${contentType || 'no content type'}).`
+    )
+  }
+
+  const buffer = await readBoundedBody(response, SUWAYOMI_MAX_PAGE_BYTES)
+  const format = imageFormatOf(buffer)
+
+  if (!format) {
+    throw new SuwayomiError('PAGE_SIGNATURE', 'Page data is not a valid JPEG or PNG.')
+  }
+
+  return { buffer, contentType, format }
+}

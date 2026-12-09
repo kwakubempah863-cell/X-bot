@@ -2,7 +2,7 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
-import { PDFDocument } from 'pdf-lib'
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
 import { getSystemStats } from './utils/stats.mjs'
@@ -85,9 +85,12 @@ import {
 
 import {
   animeSearch,
-  mangaSearch,
-  mangaChapters,
-  mangaChapterPages,
+  suwayomiSearch,
+  suwayomiChapters,
+  suwayomiChapterPages,
+  suwayomiFetchPage,
+  SuwayomiError,
+  SUWAYOMI_LIMITS,
   animeQuote,
   anilistSearch,
   giphySearch,
@@ -137,7 +140,6 @@ import { getFavorite } from './memory.mjs'
 
 const commands = new Map()
 
-const pendingManga = new Map()
 const pendingAnime = new Map()
 const groupModificationCooldowns = new Map()
 const GROUP_MODIFICATION_COOLDOWN_MS = 10_000
@@ -6711,239 +6713,603 @@ return optionText;
    MANGA
    ─────────────────────── */
 
-register(
-  'manga',
-  {
-    category: 'manga',
-    reaction: '📚',
-    description: 'Search manga/manhwa/manhua and download chapters as PDF',
-    usage: '.manga <title>'
-  },
-  async ({ runtime, group, sender, args }) => {
-    const query = args.join(' ').trim()
+/* Sessions are keyed per chat + sender, replaced on every new request, and
+ * expire after five minutes. The prompt message id is stored so a reply can be
+ * matched to the exact prompt it answers. */
+const MANGA_SEARCH_LIMIT = 5
+const MANGA_SESSION_TTL_MS = 5 * 60 * 1000
+const MANGA_MAX_CHAPTERS = SUWAYOMI_LIMITS.maxChapters
+const MANGA_COVER_TIMEOUT_MS = 8000
+const MANGA_COVER_MAX_BYTES = 4 * 1024 * 1024
+const MANGA_PREVIEW_CHAPTERS = 25
 
-    if (!query) {
-      return [
-        '📚 *X MANGA*',
-        '',
-        'Usage: `.manga <title>`',
-        '',
-        'Examples:',
-        '  `.manga Solo Leveling`',
-        '  `.manga One Piece`',
-        '  `.manga Tower of God`'
-      ].join('\n')
-    }
+const mangaSessions = new Map()
 
-    let results
-    try {
-      results = await mangaSearch(query)
-    } catch (error) {
-      return `📚 Search failed: ${error.message}`
-    }
+const MANGA_USAGE = [
+  '📚 *X MANGA*',
+  '',
+  'Usage: `.manga <title>`',
+  '',
+  'Searches Weeb Central through Suwayomi, then exports the chapters',
+  'you pick as a single PDF.',
+  '',
+  'Examples:',
+  '  `.manga Black Clover`',
+  '  `.manga Solo Leveling`'
+].join('\n')
 
-    if (!results?.length) {
-      return `📚 No results found for *${query}*.`
-    }
+const MANGA_PROMPT_FAILED =
+  '❌ I could not track that prompt message, so replies could not be matched to it. Try `.manga` again.'
 
-    const manga = results[0]
+function mangaSessionKey(group, sender) {
+  return `${group?.group_id || 'dm'}:${sender}`
+}
 
-    let chapters
-    try {
-      chapters = await mangaChapters(manga.hid, { limit: 500 })
-    } catch (error) {
-      return `📚 Found *${manga.title}* but couldn't load chapters: ${error.message}`
-    }
+export function peekMangaSession(group, sender) {
+  const session = mangaSessions.get(mangaSessionKey(group, sender))
+  if (!session) return null
 
-    if (!chapters?.length) {
-      return `📚 *${manga.title}* has no English chapters available.`
-    }
-
-    const shown = chapters.slice(0, 30)
-    const chapterLines = shown.map((ch, i) => {
-      const num = ch.number || ch.title || `#${i + 1}`
-      return `${i + 1}. Ch.${num}`
-    })
-
-    if (chapters.length > 30) {
-      chapterLines.push(`... and ${chapters.length - 30} more`)
-    }
-
-    const previewText = [
-      `📚 *${manga.title}*`,
-      '',
-      `📖 Chapters available: ${chapters.length}`,
-      `🌐 Source: ${manga.source}`,
-      '',
-      '━━━━━━━━━━━━━━━━━━━━━━',
-      chapterLines.join('\n'),
-      '━━━━━━━━━━━━━━━━━━━━━━',
-      '',
-      'Reply with:',
-      '  `.manga ch 5`        — download chapter 5',
-      '  `.manga ch 1-10`     — download chapters 1 to 10',
-      '  `.manga cancel`      — cancel'
-    ].join('\n')
-
-    pendingManga.set(`${group.group_id}:${sender}`, {
-      manga,
-      chapters,
-      source: manga.source,
-      title: manga.title,
-      createdAt: Date.now()
-    })
-
-    setTimeout(() => {
-      pendingManga.delete(`${group.group_id}:${sender}`)
-    }, 300000)
-
-    if (manga.cover) {
-      try {
-        const res = await fetch(manga.cover)
-        if (res.ok) {
-          await runtime.sendImage(
-            group.group_id,
-            Buffer.from(await res.arrayBuffer()),
-            previewText
-          )
-          return null
-        }
-      } catch {}
-    }
-
-    return previewText
-  }
-)
-
-export async function handleMangaSelection({ runtime, group, sender, args }) {
-  const key = `${group.group_id}:${sender}`
-  const pending = pendingManga.get(key)
-
-  if (!pending) return null
-
-  const input = args.join(' ').trim().toLowerCase()
-
-  if (input === 'cancel') {
-    pendingManga.delete(key)
-    return '📚 Manga selection cancelled.'
+  if (Date.now() - session.createdAt > MANGA_SESSION_TTL_MS) {
+    clearMangaSession(session.key)
+    return null
   }
 
-  const match = input.match(/^ch\s+(\d+)(?:\s*-\s*(\d+))?$/i)
+  return session
+}
 
-  if (!match) {
-    return [
-      '📚 Invalid selection.',
-      '',
-      'Use:',
-      '  `.manga ch 5`',
-      '  `.manga ch 1-10`',
-      '  `.manga cancel`'
-    ].join('\n')
+export function clearMangaSession(key) {
+  const session = mangaSessions.get(key)
+
+  if (session?.timer) clearTimeout(session.timer)
+
+  return mangaSessions.delete(key)
+}
+
+/* Registering a session always clears the previous one first, and the timeout
+ * only removes the session it was created for, so a stale timer can never
+ * delete a newer replacement. Exported for the reply hook and the tests. */
+export function startMangaSession({ group, sender, promptId, stage, results = null, manga = null, chapters = null }) {
+  if (!promptId) return null
+
+  const key = mangaSessionKey(group, sender)
+  clearMangaSession(key)
+
+  const session = {
+    key,
+    groupId: group?.group_id || null,
+    sender,
+    promptId,
+    stage,
+    results,
+    manga,
+    chapters,
+    createdAt: Date.now(),
+    timer: null
   }
 
-  const from = parseInt(match[1], 10)
-  const to = match[2] ? parseInt(match[2], 10) : from
+  session.timer = setTimeout(() => {
+    if (mangaSessions.get(key) === session) mangaSessions.delete(key)
+  }, MANGA_SESSION_TTL_MS)
 
-  if (from < 1 || to < from || to - from > 50) {
-    return '📚 Invalid range. Max 50 chapters at once.'
+  session.timer.unref?.()
+  mangaSessions.set(key, session)
+
+  return session
+}
+
+/* Test hook: drop every session and its timer. */
+export function resetMangaSessions() {
+  for (const key of [...mangaSessions.keys()]) clearMangaSession(key)
+}
+
+export function mangaSessionCount() {
+  return mangaSessions.size
+}
+
+/* `5`, `1-10` or `cancel`. Anything else is rejected with a reason so the
+ * caller can explain it. */
+export function parseMangaSelection(input) {
+  const text = String(input ?? '').trim().toLowerCase()
+
+  if (!text) return { ok: false, reason: 'empty' }
+  if (text === 'cancel') return { ok: true, type: 'cancel' }
+
+  const match = text.match(/^(\d{1,4})(?:\s*-\s*(\d{1,4}))?$/)
+
+  if (!match) return { ok: false, reason: 'malformed' }
+
+  const from = Number(match[1])
+  const to = match[2] === undefined ? from : Number(match[2])
+
+  if (from < 1 || to < 1) return { ok: false, reason: 'zero' }
+  if (to < from) return { ok: false, reason: 'reversed' }
+  if (to - from + 1 > MANGA_MAX_CHAPTERS) return { ok: false, reason: 'too-many' }
+
+  return { ok: true, type: 'range', from, to }
+}
+
+/* Every requested number must exist, so "5" on a manga without chapter 5 is a
+ * rejection rather than an empty export. */
+export function selectMangaChapters(chapters, from, to) {
+  const byNumber = new Map()
+
+  for (const chapter of chapters || []) {
+    const value = Number(chapter?.number)
+    if (!Number.isFinite(value) || byNumber.has(value)) continue
+    byNumber.set(value, chapter)
   }
 
-  const selected = pending.chapters.filter((ch) => {
-    const num = parseFloat(ch.number)
-    return !isNaN(num) && num >= from && num <= to
-  })
+  const picked = []
+  const missing = []
 
-  if (!selected.length) {
-    return `📚 No chapters found in range ${from}-${to}.`
+  for (let number = from; number <= to; number += 1) {
+    const hit = byNumber.get(number)
+    if (hit) picked.push(hit)
+    else missing.push(number)
   }
 
-  pendingManga.delete(key)
+  return { picked, missing }
+}
 
-  selected.sort((a, b) => parseFloat(a.number) - parseFloat(b.number))
+function mangaSelectionError(selection) {
+  const reasons = {
+    empty: 'Send a chapter number, a range, or `cancel`.',
+    malformed: 'That is not a chapter selection. Use `5`, `1-10` or `cancel`.',
+    zero: 'Chapter numbers start at 1.',
+    reversed: 'The range is reversed — use `.manga` formatting like `1-10`.',
+    'too-many': `A single PDF can hold at most ${MANGA_MAX_CHAPTERS} chapters.`
+  }
 
-  await runtime.safeSendMessage(
-    group.group_id,
-    {
-      text: `📚 Downloading ${selected.length} chapter(s) of *${pending.title}*...`
-    },
-    { label: 'manga download start' }
+  return `📚 ${reasons[selection.reason] || reasons.malformed}`
+}
+
+function mangaErrorMessage(error) {
+  if (error instanceof SuwayomiError) {
+    const friendly = {
+      UNREACHABLE: 'Suwayomi is not reachable right now. Try again shortly.',
+      GRAPHQL_ERROR: 'Suwayomi rejected the request. Try a different title.',
+      INVALID_RESPONSE: 'Suwayomi returned an unexpected response. The bot owner should check the container.',
+      NO_PAGES: 'That chapter has no readable pages on Weeb Central.',
+      TOO_LARGE: error.message,
+      BAD_PAGE: 'Suwayomi returned a page address the bot will not fetch, so the PDF was not built.',
+      BAD_CHAPTER: 'That chapter is missing from Suwayomi. Try refreshing the manga.',
+      BAD_MANGA: 'That manga id is not valid.',
+      PAGE_HTTP: 'A page image failed to download, so the PDF was not built.',
+      PAGE_TIMEOUT: 'A page image timed out, so the PDF was not built.',
+      PAGE_SIGNATURE: 'A page was not a valid image, so the PDF was not built.',
+      PAGE_CONTENT_TYPE: 'A page was not a valid image, so the PDF was not built.'
+    }
+
+    return `📚 ${friendly[error.code] || error.message}`
+  }
+
+  console.warn('[X MANGA] unexpected failure:', error?.message || error)
+  return '📚 Something went wrong while preparing that manga. Nothing was sent.'
+}
+
+/* ---- PDF + delivery ------------------------------------------------------ */
+
+/* Order-preserving bounded concurrency: results keep the input index, so pages
+ * cannot be shuffled even though downloads overlap. */
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length)
+  let cursor = 0
+
+  const runners = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    async () => {
+      for (;;) {
+        const index = cursor
+        cursor += 1
+        if (index >= items.length) return
+        results[index] = await worker(items[index], index)
+      }
+    }
   )
 
+  await Promise.all(runners)
+  return results
+}
+
+function addChapterDivider(pdf, font, manga, chapter) {
+  const page = pdf.addPage([595.28, 841.89])
+
+  page.drawText(String(manga?.title || 'Manga').slice(0, 60), {
+    x: 60, y: 700, size: 13, font, color: rgb(0.35, 0.35, 0.35)
+  })
+  page.drawText(`Chapter ${chapter.number}`.slice(0, 40), {
+    x: 60, y: 640, size: 30, font, color: rgb(0, 0, 0)
+  })
+
+  if (chapter.title) {
+    page.drawText(String(chapter.title).slice(0, 70), {
+      x: 60, y: 608, size: 13, font, color: rgb(0.25, 0.25, 0.25)
+    })
+  }
+}
+
+/* Builds the PDF. Any failed page aborts the whole export, so an incomplete PDF
+ * is never returned as a success. */
+export async function buildMangaPdf({
+  manga,
+  chapters,
+  pageResolver,
+  pageDownloader,
+  limits = SUWAYOMI_LIMITS
+}) {
+  if (!Array.isArray(chapters) || !chapters.length) {
+    throw new SuwayomiError('NO_CHAPTERS', 'No chapters were selected.')
+  }
+
   const pdf = await PDFDocument.create()
-  let totalPages = 0
+  const font = await pdf.embedFont(StandardFonts.Helvetica)
+  const multiChapter = chapters.length > 1
 
-  for (const chapter of selected) {
-    let pages
-    try {
-      pages = await mangaChapterPages(chapter.id)
-    } catch {
-      continue
+  let pageCount = 0
+  let totalBytes = 0
+
+  for (const chapter of chapters) {
+    const urls = await pageResolver(chapter)
+
+    if (!Array.isArray(urls) || !urls.length) {
+      throw new SuwayomiError('NO_PAGES', `Chapter ${chapter.number} returned no pages.`)
     }
 
-    if (!pages?.length) continue
+    const images = await mapWithConcurrency(urls, limits.pageConcurrency, async (url) => {
+      const page = await pageDownloader(url)
+      totalBytes += page.buffer.length
 
-    for (const pageUrl of pages) {
+      if (totalBytes > limits.maxTotalBytes) {
+        throw new SuwayomiError(
+          'TOO_LARGE',
+          'This export exceeds the total size limit. Try fewer chapters.'
+        )
+      }
+
+      return page
+    })
+
+    if (multiChapter) addChapterDivider(pdf, font, manga, chapter)
+
+    for (const image of images) {
+      pageCount += 1
+
+      if (pageCount > limits.maxPages) {
+        throw new SuwayomiError(
+          'TOO_LARGE',
+          `This export exceeds the ${limits.maxPages} page limit. Try fewer chapters.`
+        )
+      }
+
+      let embedded
+
       try {
-        const res = await fetch(pageUrl, {
-          headers: {
-            accept: 'image/*',
-            'user-agent': 'Velvet-Devil/1.0'
-          }
-        })
+        embedded = image.format === 'png'
+          ? await pdf.embedPng(image.buffer)
+          : await pdf.embedJpg(image.buffer)
+      } catch (error) {
+        throw new SuwayomiError(
+          'PAGE_SIGNATURE',
+          `A page image in chapter ${chapter.number} could not be read.`,
+          error?.message || null
+        )
+      }
 
-        if (!res.ok) continue
-
-        const buf = Buffer.from(await res.arrayBuffer())
-        if (!buf.length) continue
-
-        const h = buf.slice(0, 4)
-        const isPng = h[0] === 0x89 && h[1] === 0x50
-        const isJpg = h[0] === 0xff && h[1] === 0xd8
-
-        let img
-        if (isPng) img = await pdf.embedPng(buf)
-        else if (isJpg) img = await pdf.embedJpg(buf)
-        else continue
-
-        const page = pdf.addPage([img.width, img.height])
-        page.drawImage(img, {
-          x: 0,
-          y: 0,
-          width: img.width,
-          height: img.height
-        })
-        totalPages++
-      } catch {}
+      /* Page box equals the image box, so aspect ratio is preserved exactly. */
+      const page = pdf.addPage([embedded.width, embedded.height])
+      page.drawImage(embedded, {
+        x: 0, y: 0, width: embedded.width, height: embedded.height
+      })
     }
   }
 
-  if (totalPages === 0) {
-    return '📚 No pages could be downloaded.'
+  if (pageCount === 0) {
+    throw new SuwayomiError('NO_PAGES', 'No pages were downloaded.')
   }
 
-  const pdfBytes = await pdf.save()
-  const pdfBuffer = Buffer.from(pdfBytes)
+  const buffer = Buffer.from(await pdf.save())
 
-  const fileName = `${
-    pending.title.replace(/[^\w\s-]/g, '').trim() || 'manga'
-  }.pdf`
+  if (buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new SuwayomiError('INVALID_PDF', 'The generated PDF was not valid, so it was not sent.')
+  }
+
+  return { buffer, pageCount, chapterCount: chapters.length }
+}
+function mangaFileName(manga, chapters) {
+  const base = String(manga?.title || 'manga')
+    .replace(/[^\w\s-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  const suffix = chapters.length === 1
+    ? `ch${chapters[0].number}`
+    : `ch${chapters[0].number}-${chapters[chapters.length - 1].number}`
+
+  return `${base || 'manga'} ${suffix}.pdf`
+}
+
+function mangaDetailText(manga, chapters) {
+  const last = chapters[chapters.length - 1]
+  const preview = chapters
+    .slice(0, MANGA_PREVIEW_CHAPTERS)
+    .map((chapter) => `  Ch.${chapter.number}${chapter.title ? ` — ${chapter.title}` : ''}`)
+    .join('\n')
+
+  return [
+    `📚 *${manga.title}*`,
+    '',
+    manga.description ? String(manga.description).slice(0, 450) : null,
+    manga.author ? `👤 Author: ${manga.author}` : null,
+    manga.artist ? `🎨 Artist: ${manga.artist}` : null,
+    manga.status ? `📗 Status: ${manga.status}` : null,
+    manga.genre?.length ? `🏷 ${manga.genre.slice(0, 6).join(', ')}` : null,
+    `📖 Chapters: ${chapters.length} (Ch.${chapters[0].number}–${last.number})`,
+    '🌐 Source: Weeb Central',
+    '',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    preview,
+    chapters.length > MANGA_PREVIEW_CHAPTERS
+      ? `  …and ${chapters.length - MANGA_PREVIEW_CHAPTERS} more`
+      : null,
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '',
+    'Reply to *this message* with:',
+    '  `5`     — chapter 5',
+    '  `1-10`  — chapters 1 to 10',
+    '  `cancel`'
+  ].filter((line) => line !== null).join('\n')
+}
+
+/* Sends the prompt and stores the id of the message that actually carried it,
+ * so a reply only counts when it quotes that exact message. When a cover is
+ * used, the image message is the prompt and its id is the one stored. */
+async function sendMangaPrompt({ runtime, group, sender, text, payload }) {
+  const jid = group?.group_id
+
+  if (!jid) return '📚 Manga downloads only work inside a group.'
+
+  let sent = null
+
+  if (payload.manga?.cover) {
+    try {
+      const response = await fetch(payload.manga.cover, {
+        signal: AbortSignal.timeout(MANGA_COVER_TIMEOUT_MS)
+      })
+
+      if (response.ok) {
+        const cover = Buffer.from(await response.arrayBuffer())
+
+        if (cover.length && cover.length <= MANGA_COVER_MAX_BYTES) {
+          sent = await runtime.sendImage(jid, cover, text)
+        }
+      }
+    } catch (error) {
+      console.warn('[X MANGA] cover fetch failed:', error?.message || error)
+    }
+  }
+
+  if (!sent) {
+    sent = await runtime.safeSendMessage(jid, { text }, { label: 'manga prompt' })
+  }
+
+  if (!startMangaSession({ group, sender, promptId: sent?.key?.id || null, ...payload })) {
+    return MANGA_PROMPT_FAILED
+  }
+
+  return null
+}
+
+async function openChapterPrompt({ runtime, group, sender, manga }) {
+  let chapters
+
+  try {
+    chapters = await suwayomiChapters(manga.id)
+  } catch (error) {
+    return mangaErrorMessage(error)
+  }
+
+  if (!chapters.length) {
+    return `📚 *${manga.title}* has no readable chapters on Weeb Central.`
+  }
+
+  /* Each chapter carries its manga id so page URLs can be built later. */
+  const withMangaId = chapters.map((chapter) => ({ ...chapter, mangaId: manga.id }))
+
+  return sendMangaPrompt({
+    runtime,
+    group,
+    sender,
+    text: mangaDetailText(manga, withMangaId),
+    payload: { stage: 'chapters', manga, chapters: withMangaId }
+  })
+}
+
+async function runMangaExport({ runtime, group, sender, manga, chapters }) {
+  const jid = group?.group_id
 
   await runtime.safeSendMessage(
-    group.group_id,
+    jid,
     {
-      document: pdfBuffer,
+      text: `📚 Building PDF — *${manga.title}* · ${chapters.length} chapter(s). This can take a while.`
+    },
+    { label: 'manga export start' }
+  )
+
+  let result
+
+  try {
+    result = await buildMangaPdf({
+      manga,
+      chapters,
+      pageResolver: suwayomiChapterPages,
+      pageDownloader: suwayomiFetchPage
+    })
+  } catch (error) {
+    return mangaErrorMessage(error)
+  }
+
+  await runtime.safeSendMessage(
+    jid,
+    {
+      document: result.buffer,
       mimetype: 'application/pdf',
-      fileName,
+      fileName: mangaFileName(manga, chapters),
       caption: [
-        `📚 *${pending.title}*`,
-        `✅ Chapters: ${selected.length}`,
-        `📄 Pages: ${totalPages}`
+        `📚 *${manga.title}*`,
+        `✅ Chapters: ${result.chapterCount}`,
+        `📄 Pages: ${result.pageCount}`
       ].join('\n')
     },
     { label: 'manga pdf result' }
   )
 
   return null
+}
+
+register(
+  'manga',
+  {
+    category: 'manga',
+    reaction: '📚',
+    description: 'Search Weeb Central through Suwayomi and export chapters as a PDF',
+    usage: '.manga <title>'
+  },
+  async ({ runtime, group, sender, args }) => {
+    const query = args.join(' ').trim()
+
+    if (!query) return MANGA_USAGE
+
+    let results
+
+    try {
+      results = await suwayomiSearch(query, { limit: MANGA_SEARCH_LIMIT })
+    } catch (error) {
+      return mangaErrorMessage(error)
+    }
+
+    if (!results.length) {
+      return `📚 No results on Weeb Central for *${query}*.`
+    }
+
+    /* Exactly one match: name it so the choice is explicit, then load chapters. */
+    if (results.length === 1) {
+      return openChapterPrompt({ runtime, group, sender, manga: results[0] })
+    }
+
+    const list = results
+      .map((row, index) =>
+        `${index + 1}. *${row.title}*${row.status ? ` — ${row.status}` : ''}`
+      )
+      .join('\n')
+
+    const sent = await runtime.safeSendMessage(
+      group.group_id,
+      {
+        text: [
+          '📚 *MANGA SEARCH*',
+          '',
+          list,
+          '',
+          'Reply to *this message* with the number of the manga you want.',
+          '`.manga cancel` cancels.'
+        ].join('\n')
+      },
+      { label: 'manga search results' }
+    )
+
+    const started = startMangaSession({
+      group,
+      sender,
+      promptId: sent?.key?.id || null,
+      stage: 'manga',
+      results
+    })
+
+    return started ? null : MANGA_PROMPT_FAILED
+  }
+)
+
+/* Correlated reply handler. Returns null when the message is not a reply to a
+ * live manga prompt, so normal command dispatch is untouched. */
+export async function handleMangaReply({ runtime, group, sender, message }) {
+  const session = peekMangaSession(group, sender)
+
+  if (!session) return null
+
+  const text = (
+    message?.message?.conversation ||
+    message?.message?.extendedTextMessage?.text ||
+    message?.message?.imageMessage?.caption ||
+    ''
+  ).trim()
+
+  if (!text) return null
+
+  const contextInfo =
+    message?.message?.extendedTextMessage?.contextInfo ||
+    message?.message?.imageMessage?.contextInfo ||
+    message?.message?.videoMessage?.contextInfo ||
+    null
+
+  /* The quote must be the live prompt. Anything else - including a bare number
+   * in the chat - is left alone. */
+  if (!contextInfo?.stanzaId || contextInfo.stanzaId !== session.promptId) {
+    return null
+  }
+
+  const selection = parseMangaSelection(text)
+
+  if (!selection.ok) {
+    return { text: mangaSelectionError(selection) }
+  }
+
+  if (selection.type === 'cancel') {
+    clearMangaSession(session.key)
+    return { text: '📚 Manga selection cancelled.' }
+  }
+
+  if (session.stage === 'manga') {
+    if (selection.to !== selection.from) {
+      return { text: `📚 Reply with a single number between 1 and ${session.results?.length || 0}.` }
+    }
+
+    const chosen = session.results?.[selection.from - 1]
+
+    if (!chosen) {
+      return { text: `📚 Pick a number between 1 and ${session.results?.length || 0}.` }
+    }
+
+    clearMangaSession(session.key)
+
+    return { text: await openChapterPrompt({ runtime, group, sender, manga: chosen }) }
+  }
+
+  const { picked, missing } = selectMangaChapters(
+    session.chapters,
+    selection.from,
+    selection.to
+  )
+
+  if (missing.length) {
+    const shown = missing.slice(0, 8).join(', ')
+
+    return {
+      text: `📚 Not available on Weeb Central: ${shown}${missing.length > 8 ? '…' : ''}. Try a different selection.`
+    }
+  }
+
+  /* Clearing before the download makes a repeated reply harmless. */
+  clearMangaSession(session.key)
+
+  return {
+    text: await runMangaExport({
+      runtime,
+      group,
+      sender,
+      manga: session.manga,
+      chapters: picked
+    })
+  }
 }
 
 /* ───────────────────────
