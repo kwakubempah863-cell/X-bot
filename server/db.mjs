@@ -2871,10 +2871,12 @@ export function isBanned(jid) {
   return row
 }
 
-export function banUser(jid, { reason = null, durationMs = null, bannedBy = null } = {}) {
+export function banUser(jid, { reason = null, durationMs = null, bannedBy = null, bannedAt = null } = {}) {
   if (!jid) return null
 
-  const timestamp = now()
+  /* Callers that ban several identifier forms of the same person pass one
+   * shared timestamp, so the list can collapse them back into a single entry. */
+  const timestamp = bannedAt || now()
 
   const expiresAt = durationMs
     ? new Date(Date.now() + durationMs).toISOString()

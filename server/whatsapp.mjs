@@ -2050,6 +2050,24 @@ export class WhatsAppRuntime {
 
       if (!jid) continue
 
+      /* A banned member never gets to walk back in. The ban is written for
+       * every identifier form a user can arrive under, so check them all. */
+      if (isJoin) {
+        const identifiers = [jid, participant?.lid, participant?.phoneNumber, participant?.jid]
+          .filter(Boolean)
+
+        if (identifiers.some((identifier) => isBanned(identifier))) {
+          try {
+            await this.groupParticipantAction(event.id, [jid], 'kick')
+            console.log(`[X BAN] re-kicked a banned member from ${event.id}`)
+          } catch (error) {
+            console.warn('[X BAN] re-kick failed:', error?.message || error)
+          }
+
+          continue
+        }
+      }
+
       if (typeof participant === 'object') {
         try {
           const identity = this.resolveHumanIdentity(participant, null, event.id)

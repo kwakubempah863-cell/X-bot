@@ -1912,64 +1912,218 @@ register(
       : 'No rules configured for this group.'
 )
 
+/* ───────────────────────
+   BANS — bot-wide blocklist plus group removal
+   ─────────────────────── */
+
+/* A user can show up under several identifiers (phone JID, LID, phone number)
+ * and the bot's gate only sees whichever form the chat is addressed in, so a
+ * ban is written for every form we can resolve. Otherwise a LID-addressed
+ * copy of the same person walks straight through. */
+function banIdentityForms(targetJid, participants = []) {
+  const forms = new Set()
+  const targetKeys = new Set(participantJidKeys(targetJid))
+
+  if (targetJid) forms.add(String(targetJid).toLowerCase())
+
+  for (const participant of participants) {
+    const keys = participantIdentityKeys(participant)
+    if (![...keys].some((key) => targetKeys.has(key))) continue
+
+    for (const value of [
+      participant?.id,
+      participant?.jid,
+      participant?.lid,
+      participant?.phoneNumber
+    ]) {
+      if (value) forms.add(String(value).toLowerCase())
+    }
+  }
+
+  return [...forms]
+}
+
+/* Rows written for one ban (phone + LID) collapse into a single list entry. */
+function collapseBanRows(rows) {
+  const grouped = new Map()
+
+  for (const row of rows) {
+    const key = `${row.banned_at}|${row.reason || ''}|${row.permanent}`
+    const existing = grouped.get(key)
+
+    if (!existing) {
+      grouped.set(key, row)
+      continue
+    }
+
+    /* Prefer the phone form for the label, keep LID only when it is all we have. */
+    if (String(existing.jid).endsWith('@lid') && !String(row.jid).endsWith('@lid')) {
+      grouped.set(key, row)
+    }
+  }
+
+  return [...grouped.values()]
+}
+
+function banRemainingLabel(row) {
+  if (row.permanent === 1 || !row.expires_at) return 'permanent'
+
+  const remaining = new Date(row.expires_at).getTime() - Date.now()
+  return remaining <= 0 ? 'expired' : `expires in ${formatBanDuration(remaining)}`
+}
+
+function banTargetName(runtime, groupId, jid) {
+  return runtime.getMemberDisplayName(groupId || jid, jid, 'User')
+}
+
+async function groupParticipantsFor(runtime, groupId) {
+  if (!groupId) return []
+
+  try {
+    const metadata = await runtime.sock.groupMetadata(groupId)
+    return metadata?.participants || []
+  } catch (error) {
+    console.warn('[X BAN] could not read group members:', error?.message || error)
+    return []
+  }
+}
+
+const BAN_USAGE = [
+  '🚫 *BAN USER*',
+  '',
+  'Usage: `.wban @user [duration] [reason]`',
+  '       or reply to their message with `.wban [duration] [reason]`',
+  '',
+  'Durations: `30m`, `12h`, `7d`, `2w`, `perm`',
+  '',
+  'Banned users are removed from this group, ignored by X everywhere,',
+  'and kicked again if they rejoin. `.wunban` lifts it.'
+].join('\n')
+
+async function handleBan({ runtime, group, sender, args, mentions, message }) {
+  const target = resolveActionTarget({ message, mentions })
+
+  if (!target) return BAN_USAGE
+
+  const senderKeys = new Set(participantJidKeys(sender))
+  const targetKeys = new Set(participantJidKeys(target))
+  const botKeys = new Set(
+    [runtime.sock?.user?.id, runtime.sock?.user?.lid]
+      .filter(Boolean)
+      .flatMap(participantJidKeys)
+  )
+
+  if ([...targetKeys].some((key) => senderKeys.has(key))) {
+    return '❌ You cannot ban yourself.'
+  }
+
+  if ([...targetKeys].some((key) => botKeys.has(key))) {
+    return '❌ I am not going to ban myself.'
+  }
+
+  if (runtime.isOwner({ jid: target })) {
+    return '❌ The owner cannot be banned.'
+  }
+
+  const rest = args.filter((token) => !String(token).startsWith('@'))
+  const durationToken = rest[0] || ''
+  const explicitPermanent = /^(perm|perma|permanent|forever|life)$/i.test(durationToken)
+  const durationMs = parseBanDuration(durationToken)
+  const reason = rest
+    .slice(durationMs !== null || explicitPermanent ? 1 : 0)
+    .join(' ')
+    .trim() || null
+
+  const participants = await groupParticipantsFor(runtime, group?.group_id)
+  const forms = banIdentityForms(target, participants)
+
+  /* One timestamp for every form, so .banlist can show this as one entry. */
+  const bannedAt = new Date().toISOString()
+
+  for (const form of forms) {
+    banUser(form, { reason, durationMs, bannedBy: sender, bannedAt })
+  }
+
+  /* A bot-only ban still leaves them talking in the group, so remove them too. */
+  let removed = false
+
+  if (group?.group_id) {
+    try {
+      const result = await runtime.groupParticipantAction(group.group_id, [target], 'kick')
+      removed = (result || []).some((entry) => String(entry?.status) === '200')
+    } catch (error) {
+      console.warn('[X BAN] group removal failed:', error?.message || error)
+    }
+  }
+
+  try {
+    if (group?.group_id) {
+      addAudit(
+        group.group_id,
+        sender,
+        'ban',
+        `${target} ${durationMs === null ? 'perm' : formatBanDuration(durationMs)}`
+      )
+    }
+  } catch {}
+
+  const mention = memberMention(runtime, group?.group_id, target)
+  const label = durationMs === null ? 'permanent' : formatBanDuration(durationMs)
+
+  return {
+    text: [
+      '🚫 *USER BANNED*',
+      '',
+      `${mention.text} — ${label}`,
+      reason ? `Reason: ${reason}` : null,
+      `Identifiers stored: ${forms.length}`,
+      group?.group_id
+        ? removed
+          ? 'Removed from this group.'
+          : 'Stored, but I could not remove them (X and I both need to be admins).'
+        : null,
+      'X ignores them everywhere and kicks them again if they rejoin.'
+    ].filter(Boolean).join('\n'),
+    mentions: mention.jid ? [mention.jid] : []
+  }
+}
+
+async function handleUnban({ runtime, group, sender, mentions, message }) {
+  const target = resolveActionTarget({ message, mentions })
+
+  if (!target) {
+    return 'Usage: `.wunban @user` — or reply to their message with `.wunban`'
+  }
+
+  const participants = await groupParticipantsFor(runtime, group?.group_id)
+  const lifted = banIdentityForms(target, participants).filter((form) => unbanUser(form)).length
+  const name = banTargetName(runtime, group?.group_id, target)
+
+  return lifted
+    ? `✅ *${name}* unbanned (${lifted} identifier${lifted === 1 ? '' : 's'}). They have to rejoin the group themselves.`
+    : `⚠️ *${name}* was not banned.`
+}
+
 register(
   'ban',
   {
     category: 'owner',
-    description: '🚫 Ban a user from using any X bot',
+    description: '🚫 Ban a user from using any X bot and remove them from this group',
     usage: '.ban @user [duration] [reason]',
     owner: true
   },
-  async ({ runtime, group, sender, args, mentions }) => {
-    const target = mentions?.[0]
+  handleBan
+)
 
-    if (!target) {
-      return [
-        '🚫 *BAN USER*',
-        '',
-        'Usage: `.ban @user [duration] [reason]`',
-        '',
-        'Duration examples:',
-        '  `.ban @user 30m spamming`',
-        '  `.ban @user 7d abuse`',
-        '  `.ban @user perm harassment`',
-        '',
-        'Omit duration for permanent ban.'
-      ].join('\n')
-    }
-
-    const rest = args.filter((x) => !x.startsWith('@'))
-    const maybeDuration = rest[0] || ''
-    const durationMs = parseBanDuration(maybeDuration)
-
-    const reasonStart = durationMs !== null ? 1 : 0
-    const reason = rest.slice(reasonStart).join(' ').trim() || null
-
-    banUser(target, {
-      reason,
-      durationMs,
-      bannedBy: sender
-    })
-
-    const name = runtime.getMemberDisplayName(
-      group?.group_id || target,
-      target,
-      'User'
-    )
-
-    const durationLabel = durationMs === null
-      ? 'permanent'
-      : formatBanDuration(durationMs)
-
-    return [
-      '🚫 *USER BANNED*',
-      '',
-      `${name} — ${durationLabel}`,
-      reason ? `Reason: ${reason}` : null,
-      '',
-      'They can no longer use any X bot.'
-    ].filter(Boolean).join('\n')
-  }
+register(
+  'wban',
+  {
+    category: 'owner',
+    description: '🚫 Ban a user (mention them, or reply to their message)',
+    usage: '.wban @user [duration] [reason] | reply with .wban',
+    owner: true
+  },
+  handleBan
 )
 
 register(
@@ -1980,23 +2134,18 @@ register(
     usage: '.unban @user',
     owner: true
   },
-  async ({ runtime, group, sender, mentions }) => {
-    const target = mentions?.[0]
+  handleUnban
+)
 
-    if (!target) return 'Usage: `.unban @user`'
-
-    const ok = unbanUser(target)
-
-    const name = runtime.getMemberDisplayName(
-      group?.group_id || target,
-      target,
-      'User'
-    )
-
-    return ok
-      ? `✅ *${name}* unbanned.`
-      : `⚠️ *${name}* was not banned.`
-  }
+register(
+  'wunban',
+  {
+    category: 'owner',
+    description: '✅ Lift a user ban (mention them, or reply to their message)',
+    usage: '.wunban @user | reply with .wunban',
+    owner: true
+  },
+  handleUnban
 )
 
 register(
@@ -2008,22 +2157,29 @@ register(
     owner: true
   },
   async () => {
-    const rows = listBans()
+    const collapsed = collapseBanRows(listBans())
 
-    if (!rows.length) return '📭 No banned users.'
+    if (!collapsed.length) return '📭 No banned users.'
 
-    const lines = rows.map((row, i) => {
-      const label = row.jid.split('@')[0]
-      const when = row.permanent
-        ? 'permanent'
-        : row.expires_at
-        ? `until ${new Date(row.expires_at).toLocaleDateString()}`
-        : 'permanent'
+    const shown = collapsed.slice(0, 15)
+    const lines = shown.map((row, index) => {
+      const digits = String(row.jid).split('@')[0]
+      const label = String(row.jid).endsWith('@lid')
+        ? `lid …${digits.slice(-4)}`
+        : digits
 
-      return `${i + 1}. *${label}* — ${when}${row.reason ? ` — ${row.reason}` : ''}`
+      return `${index + 1}. *${label}* — ${banRemainingLabel(row)}${row.reason ? ` — ${row.reason}` : ''}`
     })
 
-    return ['🚫 *BAN LIST*', '', ...lines].join('\n')
+    return [
+      '🚫 *BAN LIST*',
+      `Total: ${collapsed.length}`,
+      '',
+      ...lines,
+      collapsed.length > shown.length
+        ? `…and ${collapsed.length - shown.length} more`
+        : null
+    ].filter(Boolean).join('\n')
   }
 )
 
