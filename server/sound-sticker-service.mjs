@@ -587,6 +587,8 @@ async function sendSoundSticker(runtime, jid, {
     )
   }
 
+  await runtime.throttleSend(jid)
+
   await sock.relayMessage(jid, content, {
     messageId,
     ...(typeAttrs ? { additionalAttributes: typeAttrs } : {})

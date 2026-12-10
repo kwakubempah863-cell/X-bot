@@ -204,6 +204,28 @@ const lastSendByJid = new Map()
 const sendReservationByJid = new Map()
 const MIN_GAP_MS = 1500
 
+/* [GROUP CACHE] — TTL cache for group metadata to avoid rate-limit-triggering refetches */
+const GROUP_METADATA_TTL_MS = 15 * 1000
+const groupMetadataCache = new Map() // jid -> { metadata, expiresAt }
+
+function getCachedGroupMetadata(jid) {
+  const entry = groupMetadataCache.get(String(jid))
+  if (!entry) return null
+  if (Date.now() > entry.expiresAt) {
+    groupMetadataCache.delete(String(jid))
+    return null
+  }
+  return entry.metadata
+}
+
+function setCachedGroupMetadata(jid, metadata) {
+  if (!metadata) return
+  groupMetadataCache.set(String(jid), {
+    metadata,
+    expiresAt: Date.now() + GROUP_METADATA_TTL_MS
+  })
+}
+
 async function waitForJidSendSlot(jid) {
   const key = String(jid)
   const previousReservation = sendReservationByJid.get(key)
@@ -628,6 +650,18 @@ export class WhatsAppRuntime {
         qrTimeout: 120_000,
 
         getMessage: async () => ({ conversation: '' }),
+        cachedGroupMetadata: async (jid) => {
+          const cached = getCachedGroupMetadata(jid)
+          if (cached) return cached
+          try {
+            const metadata = await sock.groupMetadata(jid)
+            setCachedGroupMetadata(jid, metadata)
+            return metadata
+          } catch (error) {
+            console.warn('[X WHATSAPP] cachedGroupMetadata fetch failed:', jid, error?.message || error)
+            return null
+          }
+        },
         markOnlineOnConnect: false,
         syncFullHistory: false,
         shouldIgnoreJid: (jid) => jid === 'status@broadcast',
@@ -868,6 +902,30 @@ export class WhatsAppRuntime {
           this.lastError = error?.message || String(error)
           console.error('[X WHATSAPP] connection.update handler error:', error)
           this.scheduleReconnect(3000)
+        }
+      })
+
+      sock.ev.on('groups.update', async (updates) => {
+        try {
+          for (const update of updates || []) {
+            if (!update?.id) continue
+            try {
+              const metadata = await sock.groupMetadata(update.id)
+              setCachedGroupMetadata(update.id, metadata)
+            } catch {}
+          }
+        } catch (error) {
+          console.warn('[X WHATSAPP] groups.update cache refresh failed:', error?.message || error)
+        }
+      })
+
+      sock.ev.on('group-participants.update', async (event) => {
+        try {
+          if (!event?.id) return
+          const metadata = await sock.groupMetadata(event.id)
+          setCachedGroupMetadata(event.id, metadata)
+        } catch (error) {
+          console.warn('[X WHATSAPP] group-participants.update cache refresh failed:', error?.message || error)
         }
       })
 
@@ -1597,6 +1655,7 @@ export class WhatsAppRuntime {
     if (!metadata) {
       try {
         metadata = await this.sock.groupMetadata(groupId)
+        setCachedGroupMetadata(groupId, metadata)
       } catch (error) {
         const code = error?.output?.statusCode || error?.statusCode
         if ([428, 408, 503, 500].includes(code)) {
@@ -3933,3 +3992,5 @@ function cleanDisplayIdentity(value) {
 
   return text
 }
+
+export { getCachedGroupMetadata, setCachedGroupMetadata }

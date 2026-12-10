@@ -134,6 +134,45 @@ import { identityFromMessage } from './rbac.mjs'
 
 import { getFavorite } from './memory.mjs'
 
+async function getGroupMetadataCached(runtime, groupId) {
+  if (!groupId) throw new Error('groupId required')
+  try {
+    const { getCachedGroupMetadata, setCachedGroupMetadata } = await import('./whatsapp.mjs')
+    const cached = getCachedGroupMetadata(groupId)
+    if (cached) return cached
+    const metadata = await runtime.sock.groupMetadata(groupId)
+    setCachedGroupMetadata(groupId, metadata)
+    return metadata
+  } catch (error) {
+    // Fallback to direct call if cache helpers unavailable
+    return runtime.sock.groupMetadata(groupId)
+  }
+}
+
+async function getGroupMetadataFresh(runtime, groupId) {
+  if (!groupId) throw new Error('groupId required')
+
+  let setCachedGroupMetadata
+  try {
+    ;({ setCachedGroupMetadata } = await import('./whatsapp.mjs'))
+  } catch (importError) {
+    console.warn('[X CACHE] dynamic import of whatsapp.mjs failed (fresh path):', importError?.message || importError)
+  }
+
+  // Network call is OUTSIDE any catch that would retry it.
+  const metadata = await runtime.sock.groupMetadata(groupId)
+
+  if (setCachedGroupMetadata) {
+    try {
+      setCachedGroupMetadata(groupId, metadata)
+    } catch (cacheError) {
+      console.warn('[X CACHE] setCachedGroupMetadata threw (fresh path):', cacheError?.message || cacheError)
+    }
+  }
+
+  return metadata
+}
+
 /* ───────────────────────
    X COMMAND REGISTRY
    ─────────────────────── */
@@ -2026,7 +2065,7 @@ async function groupParticipantsFor(runtime, groupId) {
   if (!groupId) return []
 
   try {
-    const metadata = await runtime.sock.groupMetadata(groupId)
+    const metadata = await getGroupMetadataCached(runtime, groupId)
     return metadata?.participants || []
   } catch (error) {
     console.warn('[X BAN] could not read group members:', error?.message || error)
@@ -3480,7 +3519,7 @@ for (const action of ['kick', 'promote', 'demote']) {
 
       let metadata
       try {
-        metadata = await runtime.sock.groupMetadata(group.group_id)
+        metadata = await getGroupMetadataFresh(runtime, group.group_id)
       } catch (error) {
         console.warn(
           `[X ${action.toUpperCase()}] Could not verify group admins:`,
@@ -3590,7 +3629,7 @@ async function hijackPreflight(ctx) {
 
   let metadata
   try {
-    metadata = await runtime.sock.groupMetadata(group.group_id)
+    metadata = await getGroupMetadataCached(runtime, group.group_id)
   } catch (error) {
     console.warn('[X HIJACK] metadata failed:', error?.message || error)
     return { error: '❌ Could not read the group. Nothing was changed.' }
@@ -3786,7 +3825,7 @@ const handleUnhijack = async (ctx) => {
     let present = new Set()
 
     try {
-      const metadata = await runtime.sock.groupMetadata(groupId)
+      const metadata = await getGroupMetadataCached(runtime, groupId)
       present = new Set(
         (metadata?.participants || []).flatMap((participant) => [
           ...participantIdentityKeys(participant)
@@ -8910,6 +8949,8 @@ export function commandList() {
  * manual relay path fails for any reason. */
 async function sendStickerMessage(runtime, jid, stickerBuffer, { quoted = null, isAnimated = false } = {}) {
   const sock = runtime.sock
+
+  await runtime.throttleSend(jid)
 
   try {
     const prepared = await prepareWAMessageMedia(
