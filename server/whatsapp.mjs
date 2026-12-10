@@ -670,7 +670,8 @@ export class WhatsAppRuntime {
 
         connectTimeoutMs: 120000,
         defaultQueryTimeoutMs: 180000,
-        retryRequestDelayMs: 500
+        retryRequestDelayMs: 2000,
+        maxMsgRetryCount: 2
       })
 
       this.sock = sock
