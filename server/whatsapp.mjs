@@ -649,7 +649,7 @@ export class WhatsAppRuntime {
         version: version || [4, 23, 9],
         qrTimeout: 120_000,
 
-        getMessage: async () => ({ conversation: '' }),
+        getMessage: async () => undefined,
         cachedGroupMetadata: async (jid) => {
           const cached = getCachedGroupMetadata(jid)
           if (cached) return cached

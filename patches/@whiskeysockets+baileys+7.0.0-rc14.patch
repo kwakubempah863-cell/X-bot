@@ -1,20 +1,38 @@
 diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-index f2003ac..9136b90 100644
+index f2003ac..ca7ab19 100644
 --- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-@@ -1576,11 +1576,20 @@ export const makeMessagesRecvSocket = (config) => {
-             return exec(node, false).catch(err => onUnexpectedError(err, identifier));
-         }
-     };
-+    const handleStatus = async (node) => {
-+        try {
-+            await sendMessageAck(node);
-+        } catch (error) {
-+            onUnexpectedError(error, 'processing status stanza');
-+        }
-+    };
-+
-     const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
+@@ -1208,14 +1208,15 @@ export const makeMessagesRecvSocket = (config) => {
+                         const retryNode = getBinaryNodeChild(node, 'retry');
+                         if (ids[0] && key.participant && (await willSendMessageAgain(ids[0], key.participant))) {
+                             if (key.fromMe) {
++                                // [PATCH PR #2864] Do not retry fromMe echoes — server answers with stream:error
++                                logger.debug({ key }, 'undecryptable fromMe message: acking without a retry receipt');
+                                 try {
+                                     await updateSendMessageAgainCount(ids[0], key.participant);
+-                                    logger.debug({ attrs, key }, 'recv retry request');
+-                                    await sendMessagesAgain(key, ids, retryNode, node);
+                                 }
+                                 catch (error) {
+                                     logger.error({ key, ids, trace: error instanceof Error ? error.stack : 'Unknown error' }, 'error in sending message again');
+                                 }
++                                // Don't call sendMessagesAgain — just ACK via finally block
+                             }
+                             else {
+                                 logger.info({ attrs, key }, 'recv retry for not fromMe message');
+@@ -1369,6 +1370,11 @@ export const makeMessagesRecvSocket = (config) => {
+                         }
+                         logger.debug('[handleMessage] Attempting retry request for failed decryption');
+                         // WAWeb only retry-receipts here; server emits PreKeyLow if prekeys run low.
++                        // [PATCH PR #2864] Do not retry fromMe echoes — server answers with stream:error
++                        if (msg.key.fromMe) {
++                            logger.debug({ key: msg.key }, 'undecryptable fromMe message: acking without a retry receipt');
++                            return sendMessageAck(node);
++                        }
+                         await retryMutex.mutex(async () => {
+                             try {
+                                 if (!ws.isOpen) {
+@@ -1580,7 +1586,8 @@ export const makeMessagesRecvSocket = (config) => {
          ['message', handleMessage],
          ['call', handleCall],
          ['receipt', handleReceipt],
@@ -24,10 +42,17 @@ index f2003ac..9136b90 100644
      ]), {
          isWsOpen: () => ws.isOpen,
          onUnexpectedError,
-@@ -1624,6 +1633,9 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1624,6 +1631,16 @@ export const makeMessagesRecvSocket = (config) => {
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
++    const handleStatus = async (node) => {
++        try {
++            await sendMessageAck(node);
++        } catch (error) {
++            onUnexpectedError(error, 'processing status stanza');
++        }
++    };
 +    ws.on('CB:status', async (node) => {
 +        await handleStatus(node);
 +    });
