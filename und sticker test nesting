@@ -1,0 +1,24 @@
+warning: in the working copy of 'server/sound-sticker.test.mjs', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/server/sound-sticker.test.mjs b/server/sound-sticker.test.mjs[m
+[1mindex a9c30a8..445a8c1 100644[m
+[1m--- a/server/sound-sticker.test.mjs[m
+[1m+++ b/server/sound-sticker.test.mjs[m
+[36m@@ -303,9 +303,6 @@[m [mtest('the default envelope carries no additionalAttributes', async () => {[m
+   assert.equal(Object.hasOwn(captured[0].options, 'additionalAttributes'), false)[m
+ })[m
+ [m
+[31m-test('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {[m
+[31m-  const runtime = fakeRuntime([])[m
+[31m-[m
+ /* ---- hybrid payload (X_SS_HYBRID=1) ------------------------------------- */[m
+ [m
+ async function withHybrid(value, run) {[m
+[36m@@ -399,6 +396,8 @@[m [mtest('sendSoundSticker honours X_SS_HYBRID', async () => {[m
+   assert.equal(Object.hasOwn(plain[0].message, 'stickerMessage'), false)[m
+ })[m
+ [m
+[32m+[m[32mtest('sendSoundSticker refuses payloads that cannot fit in one sticker', async () => {[m
+[32m+[m[32m  const runtime = fakeRuntime([])[m
+ [m
+   await assert.rejects([m
+     () => sendSoundSticker(runtime, '123@g.us', {[m
