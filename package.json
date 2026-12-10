@@ -11,7 +11,7 @@
     "lint:js": "eslint . --ext ts,tsx --report-unused-disable-directives",
     "lint:types": "tsc --noEmit",
     "lint": "npm run lint:types && npm run lint:js && npm run lint:css",
-    "postinstall": "npm rebuild better-sqlite3",
+    "postinstall": "npm rebuild better-sqlite3 && patch-package",
     "test": "node --test \"server/*.test.mjs\"",
     "runtime": "node --env-file=.env server/index.mjs",
     "runtime:dev": "node --env-file=.env server/index.mjs",
@@ -19,6 +19,7 @@
     "start": "node --env-file=.env server/index.mjs"
   },
   "devDependencies": {
+    "patch-package": "^8.0.1",
     "tsx": "4.20.5",
     "typescript": "6.0.2",
     "vite": "7.3.6"
