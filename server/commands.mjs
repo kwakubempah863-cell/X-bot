@@ -7472,6 +7472,7 @@ register(
           )
           console.log('[X PLAY] Image sent successfully');
         } catch (err) {
+          if (err?.code === 'WHATSAPP_RATE_LIMITED') throw err
           console.error('[X PLAY] Image send failed:', err.message);
           await runtime.safeSendMessage(
             jid,
@@ -7502,6 +7503,7 @@ register(
       return null
     } catch (error) {
       console.error('[X PLAY] error:', error)
+      if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
 
       const errorCode = String(
         error?.message || error?.code || error?.name || ''
@@ -8999,6 +9001,7 @@ const handleSticker = async (ctx, args) => {
   try {
     await sendStickerMessage(runtime, jid, finalStickerBuffer, { quoted: message, isAnimated })
   } catch (error) {
+    if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
     console.warn('[X STICKER] send failed:', error?.message || error)
     return `❌ Could not send that sticker: ${error?.message || 'unknown error'}`
   }
@@ -9007,6 +9010,7 @@ const handleSticker = async (ctx, args) => {
     try {
       await runtime.safeSendMessage(chatId, { delete: message.key })
     } catch (error) {
+      if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
       // Silent failure: the sticker was already sent, deleting the command
       // message is a nice-to-have. A 403 here is normal if the bot isn't admin.
       console.warn('[X STICKER] could not delete command message:', error?.message || error)
@@ -9072,6 +9076,7 @@ async function dropSoundStickerCommand(runtime, chatId, message) {
   try {
     await runtime.safeSendMessage(chatId, { delete: message.key })
   } catch (error) {
+    if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
     /* The sticker is already out; deleting the command is a nice-to-have. */
     console.warn('[X SOUND STICKER] could not delete command message:', error?.message || error)
   }
@@ -9214,6 +9219,7 @@ const handleSoundSticker = async (ctx, args) => {
 
     return SOUND_STICKER_WAITING_FOR_VISUAL
   } catch (error) {
+    if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
     console.warn('[X SOUND STICKER] command failed:', error?.message || error)
     return soundStickerFailure(error)
   }
@@ -9335,6 +9341,7 @@ const handleSetStatus = async (ctx, args) => {
       try {
         await runtime.safeSendMessage(chatId, { delete: message.key })
       } catch (error) {
+        if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
         console.warn(
           '[X SETSTATUS] could not delete command message:',
           error
@@ -9352,6 +9359,7 @@ const handleSetStatus = async (ctx, args) => {
       mentions: []
     }
   } catch (error) {
+    if (error?.code === 'WHATSAPP_RATE_LIMITED') throw error
     console.error(`[X COMMAND] .setstatus failed: ${error?.message || error}`)
     return {
       text: [

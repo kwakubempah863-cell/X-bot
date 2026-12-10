@@ -1760,71 +1760,66 @@ export class WhatsAppRuntime {
       ? { ...content, quoted }
       : content
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      await waitForJidSendSlot(jid)
+    await waitForJidSendSlot(jid)
 
-      try {
-        return await activeSocket.sendMessage(jid, payload, sendOptions)
-      } catch (error) {
-        const code =
-          error?.output?.payload?.statusCode ||
-          error?.output?.statusCode ||
-          error?.statusCode ||
-          error?.data?.statusCode ||
-          error?.data
+    try {
+      return await activeSocket.sendMessage(jid, payload, sendOptions)
+    } catch (error) {
+      const code =
+        error?.output?.payload?.statusCode ||
+        error?.output?.statusCode ||
+        error?.statusCode ||
+        error?.data?.statusCode ||
+        error?.data
 
-        if (String(code || '') === '420' && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 5000 * (attempt + 1)))
-
-          if (this.sock !== activeSocket || !this.isConnected()) {
-            throw error
-          }
-
-          continue
-        }
-
-        const message = String(error?.message || '')
-
-        const mediaFailure =
-          /upload timeout|media upload failed|mmg.*\.whatsapp.*\.net/i.test(message)
-
-        const connectionFailure =
-          [428, 408, 503, 500, 1006].includes(code) ||
-          /connection closed|connection lost|socket closed/i.test(message)
-
-        if (mediaFailure || connectionFailure) {
-          console.warn(
-            `[X WHATSAPP] ${label} failed because WhatsApp connection/media upload failed:`,
-            message
-          )
-
-          if (this.sock === activeSocket) {
-            this.sock = null
-            this.markDisconnected(error)
-            this.scheduleReconnect(2500)
-          }
-
-          if (retry && !mediaFailure && this.isConnected()) {
-            return this.safeSendMessage(jid, content, {
-              ...sendOptions,
-              retry: false,
-              label,
-              quoted
-            })
-          }
-
-          const wrapped = new Error(
-            mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
-          )
-
-          wrapped.code = mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
-          wrapped.cause = error
-
-          throw wrapped
-        }
-
-        throw error
+      if (String(code || '') === '420') {
+        const wrapped = new Error('WHATSAPP_RATE_LIMITED')
+        wrapped.code = 'WHATSAPP_RATE_LIMITED'
+        wrapped.cause = error
+        throw wrapped
       }
+
+      const message = String(error?.message || '')
+
+      const mediaFailure =
+        /upload timeout|media upload failed|mmg.*\.whatsapp.*\.net/i.test(message)
+
+      const connectionFailure =
+        [428, 408, 503, 500, 1006].includes(code) ||
+        /connection closed|connection lost|socket closed/i.test(message)
+
+      if (mediaFailure || connectionFailure) {
+        console.warn(
+          `[X WHATSAPP] ${label} failed because WhatsApp connection/media upload failed:`,
+          message
+        )
+
+        if (this.sock === activeSocket) {
+          this.sock = null
+          this.markDisconnected(error)
+          this.scheduleReconnect(2500)
+        }
+
+        if (retry && !mediaFailure && this.isConnected()) {
+          return this.safeSendMessage(jid, content, {
+            ...sendOptions,
+            retry: false,
+            label,
+            quoted
+          })
+        }
+
+        const wrapped = new Error(
+          mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
+        )
+
+        wrapped.code = mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
+        wrapped.cause = error
+
+        throw wrapped
+      }
+
+      throw error
     }
   }
 
@@ -3240,9 +3235,11 @@ export class WhatsAppRuntime {
       this.lastError = error?.message || String(error)
       console.error(`[X COMMAND] .${name} failed:`, error)
 
-      this.reactTo(jid, message.key, '❌').catch(() => {})
+      const rateLimited = error?.code === 'WHATSAPP_RATE_LIMITED'
+      if (!rateLimited) this.reactTo(jid, message.key, '❌').catch(() => {})
 
       if (
+        rateLimited ||
         error?.code === 'MEDIA_UPLOAD_FAILED' ||
         error?.code === 'WHATSAPP_DISCONNECTED'
       ) {
