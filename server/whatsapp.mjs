@@ -632,6 +632,7 @@ export class WhatsAppRuntime {
         syncFullHistory: false,
         shouldIgnoreJid: (jid) => jid === 'status@broadcast',
         fireInitQueries: false,
+        shouldSyncHistoryMessage: () => false,
 
         connectTimeoutMs: 120000,
         defaultQueryTimeoutMs: 180000,
