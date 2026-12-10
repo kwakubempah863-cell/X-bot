@@ -665,9 +665,53 @@ async function menuText() {
   ].join('\n')
 }
 
+const getBotHandler = async (ctx) => {
+  if (ctx.group?.group_id) return 'DM me to get your bot.'
+
+  const publicBaseUrl = String(process.env.X_PUBLIC_URL || '').trim()
+  const vpsBaseUrl = String(process.env.X_VPS_URL || '').trim()
+  const baseUrl = publicBaseUrl || vpsBaseUrl || 'http://104.207.81.67:8943'
+  const pairingUrl = `${baseUrl.replace(/\/+$/, '')}/pair`
+
+  return [
+    '╬═══「 🥀 GET YOUR BOT 」═══╬',
+    '│',
+    '│ You want your own Velvet Devil?',
+    '│',
+    `│ 1. Visit: ${pairingUrl}`,
+    '│ 2. Enter your WhatsApp number',
+    '│ 3. Get a pairing code',
+    '│ 4. Enter it in WhatsApp → Settings → Linked Devices',
+    '│',
+    "│ You'll have your own bot in under 2 minutes.",
+    '│',
+    '╬══════════════════════════╬'
+  ].join('\n')
+}
+
 /* ───────────────────────
    CORE COMMANDS
    ─────────────────────── */
+
+register(
+  'getbot',
+  {
+    category: 'core',
+    description: 'Get the link to pair your own Velvet Devil bot',
+    usage: '.getbot'
+  },
+  getBotHandler
+)
+
+register(
+  'link',
+  {
+    category: 'core',
+    description: 'Alias for .getbot',
+    usage: '.link'
+  },
+  getBotHandler
+)
 
 register(
   'menu',
@@ -7418,26 +7462,42 @@ register(
 
       if (thumbUrl) {
         try {
-          await runtime.sock.sendMessage(jid, {
-            image: { url: thumbUrl },
-            caption: captionText
-          }, { quoted: message });
+          await runtime.safeSendMessage(
+            jid,
+            {
+              image: { url: thumbUrl },
+              caption: captionText
+            },
+            { quoted: message }
+          )
           console.log('[X PLAY] Image sent successfully');
         } catch (err) {
           console.error('[X PLAY] Image send failed:', err.message);
-          await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message });
+          await runtime.safeSendMessage(
+            jid,
+            { text: captionText },
+            { quoted: message }
+          )
         }
       } else {
-        await runtime.sock.sendMessage(jid, { text: captionText }, { quoted: message });
+        await runtime.safeSendMessage(
+          jid,
+          { text: captionText },
+          { quoted: message }
+        )
       }
 
       // Send the Audio
-      await runtime.sock.sendMessage(jid, {
-        audio: mp3Buffer,
-        mimetype: 'audio/mpeg',
-        ptt: false,
-        fileName: `${title}.mp3`
-      }, { quoted: message })
+      await runtime.safeSendMessage(
+        jid,
+        {
+          audio: mp3Buffer,
+          mimetype: 'audio/mpeg',
+          ptt: false,
+          fileName: `${title}.mp3`
+        },
+        { quoted: message }
+      )
 
       return null
     } catch (error) {
@@ -8867,7 +8927,11 @@ async function sendStickerMessage(runtime, jid, stickerBuffer, { quoted = null, 
     return waMessage.key
   } catch (error) {
     console.warn('[X STICKER] relayMessage path failed, falling back to sendMessage:', error?.message || error)
-    const fallback = await sock.sendMessage(jid, { sticker: stickerBuffer }, quoted ? { quoted } : {})
+    const fallback = await runtime.safeSendMessage(
+      jid,
+      { sticker: stickerBuffer },
+      quoted ? { quoted } : {}
+    )
     return fallback?.key || null
   }
 }
@@ -8941,7 +9005,7 @@ const handleSticker = async (ctx, args) => {
 
   if (chatId && message?.key?.id) {
     try {
-      await runtime.sock.sendMessage(chatId, { delete: message.key })
+      await runtime.safeSendMessage(chatId, { delete: message.key })
     } catch (error) {
       // Silent failure: the sticker was already sent, deleting the command
       // message is a nice-to-have. A 403 here is normal if the bot isn't admin.
@@ -9006,7 +9070,7 @@ async function dropSoundStickerCommand(runtime, chatId, message) {
   if (!chatId || !message?.key?.id) return
 
   try {
-    await runtime.sock.sendMessage(chatId, { delete: message.key })
+    await runtime.safeSendMessage(chatId, { delete: message.key })
   } catch (error) {
     /* The sticker is already out; deleting the command is a nice-to-have. */
     console.warn('[X SOUND STICKER] could not delete command message:', error?.message || error)
@@ -9260,7 +9324,7 @@ const handleSetStatus = async (ctx, args) => {
       : undefined
 
     // 10. Post to status (raw Baileys API — no existing helper)
-    await runtime.sock.sendMessage('status@broadcast', payload, {
+    await runtime.safeSendMessage('status@broadcast', payload, {
       statusJidList,
       backgroundColor: '#000000',
       font: 2
@@ -9269,7 +9333,7 @@ const handleSetStatus = async (ctx, args) => {
     // 11. Auto-delete command message (exact handleSticker snippet)
     if (chatId && message?.key?.id) {
       try {
-        await runtime.sock.sendMessage(chatId, { delete: message.key })
+        await runtime.safeSendMessage(chatId, { delete: message.key })
       } catch (error) {
         console.warn(
           '[X SETSTATUS] could not delete command message:',

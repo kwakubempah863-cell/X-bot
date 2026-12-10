@@ -114,6 +114,20 @@ function commandPrefixFor(group) {
   return groupPrefix && groupPrefix !== '.' ? groupPrefix : DEFAULT_PREFIX
 }
 
+function parseCommandText(text, group) {
+  const prefix = commandPrefixFor(group)
+
+  if (text.startsWith(prefix)) {
+    return { prefix, body: text.slice(prefix.length).trim() }
+  }
+
+  if (prefix !== '.' && text.startsWith('.')) {
+    return { prefix: '.', body: text.slice(1).trim() }
+  }
+
+  return null
+}
+
 /* -------------------------------------------------------------------------- */
 /* Reaction emoji resolver                                                    */
 /* -------------------------------------------------------------------------- */
@@ -186,6 +200,37 @@ function safeFileName(str = '') {
 const SEND_MIN_DELAY_MS = 1500
 const SEND_MAX_JITTER_MS = 2500
 const SEND_PER_CHAT_PER_MIN = 10
+const lastSendByJid = new Map()
+const sendReservationByJid = new Map()
+const MIN_GAP_MS = 1500
+
+async function waitForJidSendSlot(jid) {
+  const key = String(jid)
+  const previousReservation = sendReservationByJid.get(key)
+  let releaseReservation
+  const reservation = new Promise((resolve) => {
+    releaseReservation = resolve
+  })
+
+  sendReservationByJid.set(key, reservation)
+
+  try {
+    if (previousReservation) await previousReservation
+
+    const lastSend = lastSendByJid.get(key) || 0
+    const waitMs = Math.max(0, MIN_GAP_MS - (Date.now() - lastSend))
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs))
+    }
+
+    lastSendByJid.set(key, Date.now())
+  } finally {
+    releaseReservation()
+    if (sendReservationByJid.get(key) === reservation) {
+      sendReservationByJid.delete(key)
+    }
+  }
+}
 
 /* [DEDUP] — track processed message IDs to prevent double command execution */
 const processedMessages = new Set()
@@ -205,6 +250,13 @@ const isSelfJid = (jid, ownJid) => {
   const targetDigits = digits(jidUser(jid))
   return Boolean(targetDigits && targetDigits === digits(jidUser(ownJid)))
 }
+const socketIsOpen = (sock) => {
+  const ws = sock?.ws
+  if (!ws) return false
+  if (typeof ws.isOpen === 'boolean') return ws.isOpen
+  if (typeof ws.readyState === 'number') return ws.readyState === 1
+  return false
+}
 
 export class WhatsAppRuntime {
   constructor(tenantId = 'default') {
@@ -216,6 +268,10 @@ export class WhatsAppRuntime {
     this.status = 'disconnected'
     this.lastError = null
     this.registered = false
+    /* Optional identity verifier installed by the tenant pairing service.
+     * When present it must approve the linked identity before the runtime is
+     * allowed to report itself connected. */
+    this.identityVerifier = null
     this.warmode = false
 
     this.authDir =
@@ -235,6 +291,8 @@ export class WhatsAppRuntime {
     this.connecting = false
     this.reconnectTimer = null
     this.connectionGeneration = 0
+    this.openActivation = null
+    this.identityAttempt = null
     this.syncingGroups = false
     this.lastWelcomeStyles = new Map()
     this.memberAvatarCache = new Map()
@@ -338,6 +396,197 @@ export class WhatsAppRuntime {
    * Main connection
    * --------------------------------------------------- */
 
+  async verifyAndActivate(sock = this.sock, generation = this.connectionGeneration) {
+    if (
+      !sock ||
+      sock !== this.sock ||
+      generation !== this.connectionGeneration ||
+      !socketIsOpen(sock) ||
+      this.intentionalShutdown
+    ) {
+      return false
+    }
+
+    const activeActivation = this.openActivation
+    if (activeActivation?.sock === sock && activeActivation.generation === generation) {
+      return activeActivation.promise
+    }
+
+    const activeAttempt = this.identityAttempt
+    if (activeAttempt?.sock === sock && activeAttempt.generation === generation) {
+      return activeAttempt.promise
+    }
+
+    const promise = this.verifyAndActivateOnce(sock, generation)
+    this.identityAttempt = { sock, generation, promise }
+
+    try {
+      return await promise
+    } finally {
+      if (this.identityAttempt?.promise === promise) {
+        this.identityAttempt = null
+      }
+    }
+  }
+
+  async verifyAndActivateOnce(sock, generation) {
+    if (typeof this.identityVerifier === 'function') {
+      let verdict = null
+
+      try {
+        verdict = await this.identityVerifier(sock.user?.id || null)
+      } catch (error) {
+        console.warn('[X PAIRING GUARD] verifier failed:', error?.message || error)
+        verdict = { ok: false, temporary: true, reason: 'verifier_error' }
+      }
+
+      if (
+        sock !== this.sock ||
+        generation !== this.connectionGeneration ||
+        this.intentionalShutdown
+      ) {
+        return false
+      }
+
+      if (!verdict || verdict.ok !== true) {
+        if (verdict?.temporary === true) {
+          this.status = 'verifying'
+          this.lastError = null
+          return false
+        }
+
+        this.status = 'verification_failed'
+        this.lastError = verdict?.reason || 'identity_mismatch'
+        this.intentionalShutdown = true
+
+        try {
+          sock.end?.(new Error('Identity verification failed'))
+        } catch {}
+
+        return false
+      }
+    }
+
+    if (
+      sock !== this.sock ||
+      generation !== this.connectionGeneration ||
+      !socketIsOpen(sock) ||
+      this.intentionalShutdown
+    ) {
+      return false
+    }
+
+    const promise = this.initializeOpenConnection(sock, generation)
+    this.openActivation = { sock, generation, promise }
+    return promise
+  }
+
+  async initializeOpenConnection(sock, generation) {
+    if (
+      sock !== this.sock ||
+      generation !== this.connectionGeneration ||
+      !socketIsOpen(sock) ||
+      this.intentionalShutdown
+    ) {
+      return false
+    }
+
+    this.status = 'connected'
+
+    try {
+      const { markTenantConnected } = await import('./db.mjs')
+      markTenantConnected(this.tenantId)
+    } catch (error) {
+      console.warn('[X TENANT] mark connected failed:', error?.message || error)
+    }
+
+    try {
+      const current = getTenant(this.tenantId)
+
+      if (
+        current &&
+        (!current.owner_jid ||
+          String(current.owner_jid).startsWith('pending_'))
+      ) {
+        const ownJid = sock.user?.id
+
+        if (ownJid) {
+          setTenantOwner(this.tenantId, ownJid)
+          console.log(`[X TENANT] ${this.tenantId} owner adopted: ${ownJid}`)
+
+          try {
+            const { provisionTenantDashboardUser } = await import('./auth.mjs')
+            const creds = await provisionTenantDashboardUser(this.tenantId)
+
+            if (creds) {
+              const dashboardUrl =
+                process.env.X_DASHBOARD_URL ||
+                process.env.X_PAIR_URL ||
+                'http://localhost:3000'
+
+              const loginUrl = `${dashboardUrl.replace(/\/$/, '')}/app`
+
+              await this.safeSendMessage(
+                ownJid,
+                {
+                  text: [
+                    '🔐 *VELVET DEVIL*',
+                    '',
+                    'Your login for the dashboard:',
+                    '',
+                    `👤 Username: *${creds.username}*`,
+                    `🔑 Password: *${creds.plainPassword}*`,
+                    '',
+                    `Dashboard: ${loginUrl}`,
+                    '',
+                    '_Save this. You can change your password from the Account page._'
+                  ].join('\n')
+                },
+                { label: 'dashboard credentials' }
+              )
+            }
+          } catch (error) {
+            console.warn(
+              '[X TENANT] dashboard provisioning failed:',
+              error?.message || error
+            )
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[X TENANT] owner adoption failed:', error?.message || error)
+    }
+
+    this.registered = true
+    this.qr = null
+    this.lastError = null
+    console.log('[X WHATSAPP] Connection opened.')
+
+    try {
+      await this.syncGroups()
+    } catch (error) {
+      this.lastError = error?.message || String(error)
+      console.error('[X WHATSAPP] Initial group sync failed:', error)
+    }
+
+    try {
+      await this.backfillMemberNames()
+    } catch (error) {
+      console.warn('[X WHATSAPP] Name backfill failed:', error?.message || error)
+    }
+
+    try {
+      logConnectionEvent(this.tenantId, 'connected', sock.user?.id || null)
+    } catch {}
+
+    return (
+      sock === this.sock &&
+      generation === this.connectionGeneration &&
+      this.status === 'connected' &&
+      !this.intentionalShutdown
+    )
+  }
+
   async connect() {
     if (this.connecting || this.status === 'connected') {
       return this.status
@@ -396,6 +645,8 @@ export class WhatsAppRuntime {
        * ========================================================= */
       sock.ev.process(async (events) => {
         try {
+          if (!this.isConnected()) return
+
           const upsert = events['messages.upsert']
 
           if (upsert?.messages?.length) {
@@ -532,102 +783,7 @@ export class WhatsAppRuntime {
           if (connection === 'open') {
             if (generation !== this.connectionGeneration) return
 
-            this.status = 'connected'
-
-            try {
-              const { markTenantConnected } = await import('./db.mjs')
-              markTenantConnected(this.tenantId)
-            } catch (error) {
-              console.warn('[X TENANT] mark connected failed:', error?.message || error)
-            }
-
-            try {
-              const current = getTenant(this.tenantId)
-
-              if (
-                current &&
-                (!current.owner_jid ||
-                  String(current.owner_jid).startsWith('pending_'))
-              ) {
-                const ownJid = sock?.user?.id
-
-                if (ownJid) {
-                  setTenantOwner(this.tenantId, ownJid)
-                  console.log(
-                    `[X TENANT] ${this.tenantId} owner adopted: ${ownJid}`
-                  )
-
-                  try {
-                    const {
-                      provisionTenantDashboardUser
-                    } = await import('./auth.mjs')
-
-                    const creds = await provisionTenantDashboardUser(this.tenantId)
-
-                    if (creds) {
-                      const dashboardUrl =
-                        process.env.X_DASHBOARD_URL ||
-                        process.env.X_PAIR_URL ||
-                        'http://localhost:3000'
-
-                      const loginUrl = `${dashboardUrl.replace(/\/$/, '')}/app`
-
-                      await this.safeSendMessage(
-                        ownJid,
-                        {
-                          text: [
-                            '🔐 *VELVET DEVIL*',
-                            '',
-                            'Your login for the dashboard:',
-                            '',
-                            `👤 Username: *${creds.username}*`,
-                            `🔑 Password: *${creds.plainPassword}*`,
-                            '',
-                            `Dashboard: ${loginUrl}`,
-                            '',
-                            '_Save this. You can change your password from the Account page._'
-                          ].join('\n')
-                        },
-                        { label: 'dashboard credentials' }
-                      )
-                    }
-                  } catch (error) {
-                    console.warn(
-                      '[X TENANT] dashboard provisioning failed:',
-                      error?.message || error
-                    )
-                  }
-                }
-              }
-            } catch (error) {
-              console.warn(
-                '[X TENANT] owner adoption failed:',
-                error?.message || error
-              )
-            }
-
-            this.registered = true
-            this.qr = null
-            this.lastError = null
-            console.log('[X WHATSAPP] Connection opened.')
-
-            try {
-              await this.syncGroups()
-            } catch (error) {
-              this.lastError = error?.message || String(error)
-              console.error('[X WHATSAPP] Initial group sync failed:', error)
-            }
-
-            try {
-              await this.backfillMemberNames()
-            } catch (error) {
-              console.warn('[X WHATSAPP] Name backfill failed:', error?.message || error)
-            }
-
-            try {
-              logConnectionEvent(this.tenantId, 'connected', sock?.user?.id || null)
-            } catch {}
-
+            await this.verifyAndActivate(sock, generation)
             return
           }
 
@@ -681,14 +837,22 @@ export class WhatsAppRuntime {
                 this.reconnectTimer = null
               }
 
+              try {
+                const { markTenantLoggedOut } = await import('./db.mjs')
+                markTenantLoggedOut(this.tenantId)
+              } catch (error) {
+                console.warn('[X TENANT] mark logged out failed:', error?.message || error)
+              }
+
               return
             }
 
             this.status = loggedOut ? 'logged_out' : 'reconnecting'
 
             try {
-              const { markTenantDisconnected } = await import('./db.mjs')
-              markTenantDisconnected(this.tenantId)
+              const { markTenantLoggedOut, markTenantDisconnected } = await import('./db.mjs')
+              if (loggedOut) markTenantLoggedOut(this.tenantId)
+              else markTenantDisconnected(this.tenantId)
             } catch (error) {
               console.warn('[X TENANT] mark disconnected failed:', error?.message || error)
             }
@@ -1570,7 +1734,12 @@ export class WhatsAppRuntime {
    * --------------------------------------------------- */
 
   async safeSendMessage(jid, content, options = {}) {
-    const { retry = false, label = 'message', quoted = null } = options
+    const {
+      retry = false,
+      label = 'message',
+      quoted = null,
+      ...sendOptions
+    } = options
 
     if (!this.isConnected() || !this.sock) {
       const error = new Error('WHATSAPP_DISCONNECTED')
@@ -1591,50 +1760,71 @@ export class WhatsAppRuntime {
       ? { ...content, quoted }
       : content
 
-    try {
-      return await activeSocket.sendMessage(jid, payload)
-    } catch (error) {
-      const code =
-        error?.output?.statusCode ||
-        error?.statusCode ||
-        error?.data?.statusCode
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await waitForJidSendSlot(jid)
 
-      const message = String(error?.message || '')
+      try {
+        return await activeSocket.sendMessage(jid, payload, sendOptions)
+      } catch (error) {
+        const code =
+          error?.output?.payload?.statusCode ||
+          error?.output?.statusCode ||
+          error?.statusCode ||
+          error?.data?.statusCode ||
+          error?.data
 
-      const mediaFailure =
-        /upload timeout|media upload failed|mmg.*\.whatsapp.*\.net/i.test(message)
+        if (String(code || '') === '420' && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 5000 * (attempt + 1)))
 
-      const connectionFailure =
-        [428, 408, 503, 500, 1006].includes(code) ||
-        /connection closed|connection lost|socket closed/i.test(message)
+          if (this.sock !== activeSocket || !this.isConnected()) {
+            throw error
+          }
 
-      if (mediaFailure || connectionFailure) {
-        console.warn(
-          `[X WHATSAPP] ${label} failed because WhatsApp connection/media upload failed:`,
-          message
-        )
-
-        if (this.sock === activeSocket) {
-          this.sock = null
-          this.markDisconnected(error)
-          this.scheduleReconnect(2500)
+          continue
         }
 
-        if (retry && !mediaFailure && this.isConnected()) {
-          return this.safeSendMessage(jid, content, { retry: false, label, quoted })
+        const message = String(error?.message || '')
+
+        const mediaFailure =
+          /upload timeout|media upload failed|mmg.*\.whatsapp.*\.net/i.test(message)
+
+        const connectionFailure =
+          [428, 408, 503, 500, 1006].includes(code) ||
+          /connection closed|connection lost|socket closed/i.test(message)
+
+        if (mediaFailure || connectionFailure) {
+          console.warn(
+            `[X WHATSAPP] ${label} failed because WhatsApp connection/media upload failed:`,
+            message
+          )
+
+          if (this.sock === activeSocket) {
+            this.sock = null
+            this.markDisconnected(error)
+            this.scheduleReconnect(2500)
+          }
+
+          if (retry && !mediaFailure && this.isConnected()) {
+            return this.safeSendMessage(jid, content, {
+              ...sendOptions,
+              retry: false,
+              label,
+              quoted
+            })
+          }
+
+          const wrapped = new Error(
+            mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
+          )
+
+          wrapped.code = mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
+          wrapped.cause = error
+
+          throw wrapped
         }
 
-        const wrapped = new Error(
-          mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
-        )
-
-        wrapped.code = mediaFailure ? 'MEDIA_UPLOAD_FAILED' : 'WHATSAPP_DISCONNECTED'
-        wrapped.cause = error
-
-        throw wrapped
+        throw error
       }
-
-      throw error
     }
   }
 
@@ -2328,7 +2518,17 @@ export class WhatsAppRuntime {
     const ban = isBanned(sender)
     if (ban) return
 
-    const group = jid.endsWith('@g.us') ? getGroup(this.tenantId, jid) : null
+    const isGroupChat = jid.endsWith('@g.us')
+    let group = isGroupChat ? getGroup(this.tenantId, jid) : null
+
+    if (isGroupChat && !group && parseCommandText(text, null)?.body) {
+      try {
+        await this.syncGroup(jid)
+        group = getGroup(this.tenantId, jid)
+      } catch (error) {
+        console.warn('[X WHATSAPP] Could not sync group before command:', error?.message || error)
+      }
+    }
 
     /* ====================================================================== */
     /* [X SOUND STICKER] — claim the second half of a .ss flow                 */
@@ -2383,11 +2583,11 @@ export class WhatsAppRuntime {
     /* [X DM AGENT] — inbound DMs only                                        */
     /* ====================================================================== */
 
-    if (!group) {
-      const prefix = DEFAULT_PREFIX
+    if (!isGroupChat) {
+      const parsedCommand = parseCommandText(text, null)
 
-      if (text.startsWith(prefix)) {
-        const [dmCommandName, ...dmArgs] = text.slice(prefix.length).trim().split(/\s+/)
+      if (parsedCommand) {
+        const [dmCommandName, ...dmArgs] = parsedCommand.body.split(/\s+/)
         const lower = String(dmCommandName || '').toLowerCase()
 
         if (['fav', 'beef'].includes(lower)) {
@@ -2403,7 +2603,7 @@ export class WhatsAppRuntime {
               await this.safeSendMessage(
                 jid,
                 { text: typeof response === 'string' ? response : response.text },
-                { label: `.${dmCommandName} DM response`, quoted: message }
+                { label: `${parsedCommand.prefix}${dmCommandName} DM response`, quoted: message }
               )
             }
           } catch (error) {
@@ -2485,6 +2685,22 @@ export class WhatsAppRuntime {
       return
     }
 
+    if (!group) {
+      if (parseCommandText(text, null)?.body) {
+        console.warn(`[X WHATSAPP] Ignoring command in unsynced group ${jid}`)
+        try {
+          await this.safeSendMessage(
+            jid,
+            { text: 'I could not load this group yet, so commands are temporarily unavailable. Please try again shortly.' },
+            { label: 'group not synced', quoted: message }
+          )
+        } catch (error) {
+          console.warn('[X WHATSAPP] Could not report unsynced group:', error?.message || error)
+        }
+      }
+      return
+    }
+
     /* ====================================================================== */
     /* Group-only from here on                                                */
     /* ====================================================================== */
@@ -2494,7 +2710,7 @@ export class WhatsAppRuntime {
     if (
       sender &&
       text &&
-      !text.startsWith(commandPrefixFor(group))
+      !parseCommandText(text, group)
     ) {
       try {
         learnFromMessage({
@@ -2803,11 +3019,10 @@ export class WhatsAppRuntime {
 
     if (!text) return
 
-    const prefix = commandPrefixFor(group)
+    const parsedCommand = parseCommandText(text, group)
+    if (!parsedCommand) return
 
-    if (!text.startsWith(prefix)) return
-
-    const body = text.slice(prefix.length).trim()
+    const { prefix, body } = parsedCommand
     const [name, ...args] = body.split(/\s+/)
 
     if (!name) return
@@ -2870,7 +3085,18 @@ export class WhatsAppRuntime {
       identity,
       member: group ? getMember(this.tenantId, group.group_id, sender) : null
     })
-    if (getBotMode() === 'private' && role !== 'owner') return
+    if (getBotMode() === 'private' && role !== 'owner') {
+      try {
+        await this.safeSendMessage(
+          jid,
+          { text: '🔒 The bot is in private mode; only the owner can use commands.' },
+          { label: 'private mode command notice', quoted: message }
+        )
+      } catch (error) {
+        console.warn('[X WHATSAPP] Could not report private mode:', error?.message || error)
+      }
+      return
+    }
 
     if (command.owner && !can(role, 'owner')) {
       try {
