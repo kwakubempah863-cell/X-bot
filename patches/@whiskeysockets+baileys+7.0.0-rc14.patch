@@ -1,5 +1,5 @@
 diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-index f2003ac..ca7ab19 100644
+index f2003ac..99e2d71 100644
 --- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 @@ -1208,14 +1208,15 @@ export const makeMessagesRecvSocket = (config) => {
@@ -32,7 +32,20 @@ index f2003ac..ca7ab19 100644
                          await retryMutex.mutex(async () => {
                              try {
                                  if (!ws.isOpen) {
-@@ -1580,7 +1586,8 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1576,11 +1582,20 @@ export const makeMessagesRecvSocket = (config) => {
+             return exec(node, false).catch(err => onUnexpectedError(err, identifier));
+         }
+     };
+-    const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
++    const handleStatus = async (node) => {
++    try {
++        await sendMessageAck(node);
++    } catch (error) {
++        onUnexpectedError(error, 'processing status stanza');
++    }
++};
++
++const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
          ['message', handleMessage],
          ['call', handleCall],
          ['receipt', handleReceipt],
@@ -42,17 +55,10 @@ index f2003ac..ca7ab19 100644
      ]), {
          isWsOpen: () => ws.isOpen,
          onUnexpectedError,
-@@ -1624,6 +1631,16 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1624,6 +1639,9 @@ export const makeMessagesRecvSocket = (config) => {
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
-+    const handleStatus = async (node) => {
-+        try {
-+            await sendMessageAck(node);
-+        } catch (error) {
-+            onUnexpectedError(error, 'processing status stanza');
-+        }
-+    };
 +    ws.on('CB:status', async (node) => {
 +        await handleStatus(node);
 +    });
