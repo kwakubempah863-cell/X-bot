@@ -2,6 +2,7 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
+import { Readable } from 'stream'
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
@@ -7127,7 +7128,7 @@ function mangaDetailText(manga, chapters) {
     manga.status ? `📗 Status: ${manga.status}` : null,
     manga.genre?.length ? `🏷 ${manga.genre.slice(0, 6).join(', ')}` : null,
     `📖 Chapters: ${chapters.length} (Ch.${chapters[0].number}–${last.number})`,
-    '🌐 Source: Weeb Central',
+    '🌐 Source: Suwayomi',
     '',
     '━━━━━━━━━━━━━━━━━━━━━━',
     preview,
@@ -7192,7 +7193,7 @@ async function openChapterPrompt({ runtime, group, sender, manga }) {
   }
 
   if (!chapters.length) {
-    return `📚 *${manga.title}* has no readable chapters on Weeb Central.`
+    return `📚 *${manga.title}* has no readable chapters.`
   }
 
   /* Each chapter carries its manga id so page URLs can be built later. */
@@ -7231,10 +7232,12 @@ async function runMangaExport({ runtime, group, sender, manga, chapters }) {
     return mangaErrorMessage(error)
   }
 
+  const stream = Readable.from(result.buffer)
+
   await runtime.safeSendMessage(
     jid,
     {
-      document: result.buffer,
+      document: stream,
       mimetype: 'application/pdf',
       fileName: mangaFileName(manga, chapters),
       caption: [
@@ -7271,7 +7274,7 @@ register(
     }
 
     if (!results.length) {
-      return `📚 No results on Weeb Central for *${query}*.`
+      return `📚 No results found for *${query}*.`
     }
 
     /* Exactly one match: name it so the choice is explicit, then load chapters. */
@@ -7281,7 +7284,7 @@ register(
 
     const list = results
       .map((row, index) =>
-        `${index + 1}. *${row.title}*${row.status ? ` — ${row.status}` : ''}`
+        `${index + 1}. *${row.title}* — ${row.source || 'Unknown Source'}`
       )
       .join('\n')
 

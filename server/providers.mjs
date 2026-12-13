@@ -1,3 +1,5 @@
+import sharp from 'sharp'
+
 /* -------------------------------------------------------------------------- */
 /* Shared fetch helper                                                        */
 /* -------------------------------------------------------------------------- */
@@ -750,12 +752,12 @@ const WEEB_CENTRAL_SOURCE_ID = '2131019126180322627'
 
 const SUWAYOMI_REQUEST_TIMEOUT_MS = 15000
 const SUWAYOMI_MAX_JSON_BYTES = 4 * 1024 * 1024
-const SUWAYOMI_PAGE_TIMEOUT_MS = 20000
+const SUWAYOMI_PAGE_TIMEOUT_MS = 60000
 const SUWAYOMI_MAX_PAGE_BYTES = 12 * 1024 * 1024
 const SUWAYOMI_MAX_TOTAL_BYTES = 320 * 1024 * 1024
 const SUWAYOMI_MAX_PAGES = 1500
 const SUWAYOMI_MAX_CHAPTERS = 50
-const SUWAYOMI_PAGE_CONCURRENCY = 4
+const SUWAYOMI_PAGE_CONCURRENCY = 1
 
 /* Conservative, documented budgets. Exported so callers and tests share them. */
 export const SUWAYOMI_LIMITS = Object.freeze({
@@ -942,11 +944,10 @@ const MANGA_FIELDS = 'id title description thumbnailUrl author artist status gen
 const CHAPTER_FIELDS = 'id mangaId chapterNumber name pageCount'
 
 const SEARCH_QUERY = `
-  query ($title: String!, $sourceId: LongString!, $limit: Int!) {
+  query ($title: String!, $limit: Int!) {
     mangas(
       filter: {
         title: { includesInsensitive: $title }
-        sourceId: { equalTo: $sourceId }
       }
       first: $limit
     ) {
@@ -1009,6 +1010,15 @@ function stripHtml(value) {
     .trim()
 }
 
+function sourceLabel(row) {
+  const id = row?.sourceId === undefined || row?.sourceId === null
+    ? null
+    : String(row.sourceId)
+
+  if (id === WEEB_CENTRAL_SOURCE_ID) return 'Weeb Central'
+  return id || 'Unknown Source'
+}
+
 /* Verified MangaType -> the shape the bot already uses (thumbnailUrl becomes
  * cover, sourceId stays a string). */
 function normalizeMangaRow(row) {
@@ -1031,11 +1041,11 @@ function normalizeMangaRow(row) {
     sourceId: row?.sourceId === undefined || row?.sourceId === null
       ? null
       : String(row.sourceId),
-    source: 'weebcentral'
+    source: sourceLabel(row)
   }
 }
 
-/* Searches Weeb Central through Suwayomi with server-side source filtering. */
+/* Searches all installed sources through Suwayomi. */
 export async function suwayomiSearch(query, { limit = 5 } = {}) {
   const title = String(query || '').trim()
 
@@ -1045,23 +1055,12 @@ export async function suwayomiSearch(query, { limit = 5 } = {}) {
 
   const data = await suwayomiGraphql(SEARCH_QUERY, {
     title,
-    sourceId: WEEB_CENTRAL_SOURCE_ID,
     limit: wanted
   })
 
   const rows = rowsFromPayload(data, 'mangas')
 
-  /* The filter is server side, but every returned id is still validated so a
-   * misconfigured filter can never surface another source's manga. */
-  const own = rows.filter((row) => isWeebCentralSource(row?.sourceId))
-
-  if (own.length < rows.length) {
-    console.log(
-      `[X MANGA] ignored ${rows.length - own.length} result(s) from other sources`
-    )
-  }
-
-  return own.slice(0, wanted).map(normalizeMangaRow).filter((row) => row.id)
+  return rows.slice(0, wanted).map(normalizeMangaRow).filter((row) => row.id)
 }
 
 /* Chapters for one manga, ascending by chapter number, one row per number.
@@ -1233,12 +1232,29 @@ export async function suwayomiFetchPage(url) {
     )
   }
 
-  const buffer = await readBoundedBody(response, SUWAYOMI_MAX_PAGE_BYTES)
-  const format = imageFormatOf(buffer)
+  const rawBuffer = await readBoundedBody(response, SUWAYOMI_MAX_PAGE_BYTES)
+  let buffer
+  let format = 'jpeg'
 
-  if (!format) {
-    throw new SuwayomiError('PAGE_SIGNATURE', 'Page data is not a valid JPEG or PNG.')
+  try {
+    // Force sharp to parse and re-encode EVERY image to JPEG.
+    // This fixes corrupted images, WebP, and ensures pdf-lib gets a clean JPEG.
+    buffer = await sharp(rawBuffer)
+      .jpeg({ quality: 85 })
+      .toBuffer()
+  } catch (error) {
+    console.warn('[X MANGA] Sharp conversion failed:', {
+      error: error?.message || error,
+      contentType,
+      bufferLength: rawBuffer.length,
+      preview: rawBuffer.subarray(0, 100).toString('utf8').replace(/[^\x20-\x7E]/g, '.')
+    })
+    throw new SuwayomiError(
+      'PAGE_SIGNATURE',
+      'Page data could not be converted to a valid JPEG.',
+      error?.message || null
+    )
   }
 
-  return { buffer, contentType, format }
+  return { buffer, contentType: 'image/jpeg', format }
 }

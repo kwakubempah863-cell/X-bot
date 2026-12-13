@@ -1232,14 +1232,8 @@ try {
   await app.listen({ port, host: process.env.HOST || '0.0.0.0' })
 
   if (process.env.X_AUTOSTART_WHATSAPP !== 'false') {
-    try {
-      runtime = await botManager.start('default')
-      console.log('[X BOOT] Default tenant connected.')
-    } catch (error) {
-      console.error('[X BOOT] Default tenant failed:', error?.message || error)
-    }
-
     const count = await botManager.startAll()
+    runtime = botManager.get('default') || null
     console.log(`[X BOOT] ${count} tenant runtime(s) running.`)
   }
 } catch (e) {
