@@ -501,7 +501,7 @@ const PLAYER_CLIENT_FALLBACK = 'web_safari,tv';
 const PROXY_ENV = (process.env.X_PLAY_PROXY || '').trim();
 const PROXY_URL = PROXY_ENV.toLowerCase() === 'none'
   ? null
-  : (PROXY_ENV || 'http://100.81.205.126:8888');
+  : (PROXY_ENV || null);
 
 /* bgutil PO Token provider (yt-dlp plugin `bgutil-ytdlp-pot-provider`) endpoint.
  * It is a separate extractor, so it needs its own --extractor-args flag. */
