@@ -1229,7 +1229,7 @@ if (!agentConfig.ok) {
 }
 
 try {
-  await app.listen({ port, host: process.env.HOST || '0.0.0.0' })
+  await app.listen({ port: 30508, host: '0.0.0.0' })
 
   if (process.env.X_AUTOSTART_WHATSAPP !== 'false') {
     const count = await botManager.startAll()
