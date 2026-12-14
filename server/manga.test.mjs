@@ -18,6 +18,7 @@ import {
 import {
   suwayomiSearch,
   suwayomiChapters,
+  suwayomiEnsureChapters,
   suwayomiChapterPages,
   suwayomiFetchPage,
   resolveSuwayomiPageUrl,
@@ -602,7 +603,7 @@ test('search maps thumbnailUrl to cover and keeps the metadata', async () => {
   assert.equal(row.status, 'ONGOING')
   assert.deepEqual(row.genre, ['Action', 'Fantasy'])
   assert.equal(row.sourceId, WEEB_SOURCE)
-  assert.equal(row.source, 'weebcentral')
+  assert.equal(row.source, 'Weeb Central')
 })
 
 test('a returned record from another source is never presented', async () => {
@@ -654,6 +655,28 @@ test('chapters use the verified condition query', async () => {
   assert.match(query, /chapters\(condition: \{ mangaId: \$mangaId \}, first: 2000\)/)
   assert.match(query, /nodes \{ id mangaId chapterNumber name pageCount \}/)
   assert.equal(lastVariables().mangaId, 416)
+})
+
+test('chapter initialization sends the required fetchManga and fetchChapters fields', async () => {
+  useMock()
+
+  await suwayomiEnsureChapters(416)
+
+  const queries = mockState.queries
+  const variables = mockState.variables
+
+  const libraryIdx = queries.findIndex((queryEntry) => queryEntry.includes('updateManga'))
+  const fetchIdx = queries.findIndex((queryEntry) => queryEntry.includes('fetchMangaAndChapters'))
+
+  assert.ok(libraryIdx !== -1, 'the library update mutation must be sent')
+  assert.ok(fetchIdx !== -1, 'the chapter fetch mutation must be sent')
+  assert.ok(libraryIdx < fetchIdx, 'library update must run before chapter fetching')
+
+  assert.match(queries[fetchIdx], /fetchManga: true/)
+  assert.match(queries[fetchIdx], /fetchChapters: true/)
+
+  assert.equal(variables[fetchIdx].id, 416, 'the fetch mutation receives the manga id')
+  assert.equal(variables[libraryIdx].id, 416, 'the library update receives the manga id')
 })
 
 test('chapters keep fractional numbers and never treat -1 as zero pages', async () => {

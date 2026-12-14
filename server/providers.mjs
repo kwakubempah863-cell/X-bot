@@ -944,10 +944,11 @@ const MANGA_FIELDS = 'id title description thumbnailUrl author artist status gen
 const CHAPTER_FIELDS = 'id mangaId chapterNumber name pageCount'
 
 const SEARCH_QUERY = `
-  query ($title: String!, $limit: Int!) {
+  query ($title: String!, $sourceId: LongString!, $limit: Int!) {
     mangas(
       filter: {
         title: { includesInsensitive: $title }
+        sourceId: { equalTo: $sourceId }
       }
       first: $limit
     ) {
@@ -1045,7 +1046,7 @@ function normalizeMangaRow(row) {
   }
 }
 
-/* Searches all installed sources through Suwayomi. */
+/* Searches Weeb Central through Suwayomi, filtered server-side by sourceId. */
 export async function suwayomiSearch(query, { limit = 5 } = {}) {
   const title = String(query || '').trim()
 
@@ -1055,12 +1056,17 @@ export async function suwayomiSearch(query, { limit = 5 } = {}) {
 
   const data = await suwayomiGraphql(SEARCH_QUERY, {
     title,
+    sourceId: WEEB_CENTRAL_SOURCE_ID,
     limit: wanted
   })
 
   const rows = rowsFromPayload(data, 'mangas')
 
-  return rows.slice(0, wanted).map(normalizeMangaRow).filter((row) => row.id)
+  return rows
+    .slice(0, wanted)
+    .map(normalizeMangaRow)
+    .filter((row) => row.id)
+    .filter((row) => isWeebCentralSource(row?.sourceId))
 }
 
 /* Chapters for one manga, ascending by chapter number, one row per number.
@@ -1074,7 +1080,7 @@ export async function suwayomiEnsureChapters(mangaId) {
   const ADD_MUTATION = `mutation ($id: Int!) { updateManga(input: {id: $id, patch: {inLibrary: true}}) { manga { id } } }`;
   await suwayomiGraphql(ADD_MUTATION, { id });
 
-  const FETCH_MUTATION = `mutation ($id: Int!) { fetchMangaAndChapters(input: {id: $id}) { manga { id } } }`;
+  const FETCH_MUTATION = `mutation ($id: Int!) { fetchMangaAndChapters(input: {id: $id, fetchManga: true, fetchChapters: true}) { manga { id } } }`;
   await suwayomiGraphql(FETCH_MUTATION, { id });
 
   // Give Suwayomi a brief moment to write the chapters to the database
