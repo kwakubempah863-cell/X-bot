@@ -168,7 +168,8 @@ const fakeRuntime = {
   sendImage: async () => ({ key: { id: 'sent-image' } })
 }
 
-const replyTo = (stanzaId, text) => ({
+const replyTo = (stanzaId, text, key = { remoteJid: groupA.group_id, fromMe: false, id: 'reply-message-id', participant: userA }) => ({
+  key,
   message: { extendedTextMessage: { text, contextInfo: stanzaId ? { stanzaId } : {} } }
 })
 
@@ -239,6 +240,34 @@ test('missing chapters are reported and the session stays open', async () => {
     assert.match(result.text, /Not available on Weeb Central/)
     assert.match(result.text, /2, 3/)
     assert.ok(peekMangaSession(groupA, userA))
+  } finally {
+    resetMangaSessions()
+  }
+})
+
+test('a reply without a complete message or key is left alone', async () => {
+  resetMangaSessions()
+
+  try {
+    startMangaSession(chapterSession('PROMPT-4'))
+
+    /* missing the message key entirely */
+    assert.equal(await handleMangaReply({
+      runtime: fakeRuntime,
+      group: groupA,
+      sender: userA,
+      message: { message: { extendedTextMessage: { text: 'cancel', contextInfo: { stanzaId: 'PROMPT-4' } } } }
+    }), null)
+
+    /* keyed but missing the message body */
+    assert.equal(await handleMangaReply({
+      runtime: fakeRuntime,
+      group: groupA,
+      sender: userA,
+      message: { key: { remoteJid: groupA.group_id, fromMe: false, id: 'reply-message-id', participant: userA } }
+    }), null)
+
+    assert.ok(peekMangaSession(groupA, userA), 'session survives unrelated replies')
   } finally {
     resetMangaSessions()
   }

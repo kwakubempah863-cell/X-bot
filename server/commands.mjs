@@ -7320,6 +7320,15 @@ register(
 /* Correlated reply handler. Returns null when the message is not a reply to a
  * live manga prompt, so normal command dispatch is untouched. */
 export async function handleMangaReply({ runtime, group, sender, message }) {
+  /* A correlated reply must be a complete, keyed WhatsApp message. The reply
+   * hook forwards `message` (including its key) straight back into the send
+   * path, so a malformed message would otherwise be dereferenced there and
+   * throw (`.toString()` on undefined). Anything malformed is unrelated. */
+  if (!runtime || typeof sender !== 'string' || !sender) return null
+  if (!message || typeof message !== 'object') return null
+  if (!message.key || typeof message.key.remoteJid !== 'string') return null
+  if (!message.message || typeof message.message !== 'object') return null
+
   const session = peekMangaSession(group, sender)
 
   if (!session) return null

@@ -1817,14 +1817,16 @@ export class WhatsAppRuntime {
 
     const activeSocket = this.sock
 
-    const payload = quoted
-      ? { ...content, quoted }
-      : content
-
     await waitForJidSendSlot(jid)
 
+    /* Baileys reads `quoted` from the send options, not from the content
+     * object, so forward it as an option rather than embedding it in content. */
+    const messageOptions = quoted
+      ? { ...sendOptions, quoted }
+      : sendOptions
+
     try {
-      return await activeSocket.sendMessage(jid, payload, sendOptions)
+      return await activeSocket.sendMessage(jid, content, messageOptions)
     } catch (error) {
       const code =
         error?.output?.payload?.statusCode ||
@@ -2632,7 +2634,12 @@ export class WhatsAppRuntime {
         return
       }
     } catch (error) {
-      console.warn('[X MANGA] reply hook failed:', error?.message || error)
+      console.warn('[X MANGA] reply hook failed', {
+        name: error?.name || 'Error',
+        message: error?.message || String(error),
+        cause: error?.cause ? (error.cause?.message || String(error.cause)) : null,
+        stack: error?.stack || null
+      })
     }
 
     /* ====================================================================== */
