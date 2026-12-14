@@ -2,7 +2,6 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
-import { Readable } from 'stream'
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
 import cheerio from 'cheerio-without-node-native'
 import yts from 'yt-search'
@@ -7234,12 +7233,10 @@ async function runMangaExport({ runtime, group, sender, manga, chapters }) {
     return mangaErrorMessage(error)
   }
 
-  const stream = Readable.from(result.buffer)
-
   await runtime.safeSendMessage(
     jid,
     {
-      document: stream,
+      document: result.buffer,
       mimetype: 'application/pdf',
       fileName: mangaFileName(manga, chapters),
       caption: [
