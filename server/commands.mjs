@@ -88,6 +88,7 @@ import {
   animeSearch,
   suwayomiSearch,
   suwayomiChapters,
+  suwayomiEnsureChapters,
   suwayomiChapterPages,
   suwayomiFetchPage,
   SuwayomiError,
@@ -7187,6 +7188,7 @@ async function openChapterPrompt({ runtime, group, sender, manga }) {
   let chapters
 
   try {
+    await suwayomiEnsureChapters(manga.id) // <-- Add this line
     chapters = await suwayomiChapters(manga.id)
   } catch (error) {
     return mangaErrorMessage(error)

@@ -1066,6 +1066,20 @@ export async function suwayomiSearch(query, { limit = 5 } = {}) {
 /* Chapters for one manga, ascending by chapter number, one row per number.
  * `pageCount` is passed through untouched: the live server stores -1 for
  * chapters that have not been fetched yet, and -1 must not read as "no pages". */
+/* Ensures a manga is in the library and forces Suwayomi to fetch its chapters */
+export async function suwayomiEnsureChapters(mangaId) {
+  const id = toNumber(mangaId);
+  if (!id) return;
+
+  const ADD_MUTATION = `mutation ($id: Int!) { updateManga(input: {id: $id, patch: {inLibrary: true}}) { manga { id } } }`;
+  await suwayomiGraphql(ADD_MUTATION, { id });
+
+  const FETCH_MUTATION = `mutation ($id: Int!) { fetchMangaAndChapters(input: {id: $id}) { manga { id } } }`;
+  await suwayomiGraphql(FETCH_MUTATION, { id });
+
+  // Give Suwayomi a brief moment to write the chapters to the database
+  await new Promise(resolve => setTimeout(resolve, 2000));
+}
 export async function suwayomiChapters(mangaId) {
   const id = toNumber(mangaId)
 
